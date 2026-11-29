@@ -1,0 +1,44 @@
+// Frame-time bot: where the time goes at each height. JS profile (self time by function),
+// draw calls and triangles. Usage: node tools/perfbot.cjs <html> [out.json]
+const { chromium } = require('playwright');
+const fs = require('fs');
+const path = require('path');
+const file = path.resolve(process.argv[2] || 'dist/index.html');
+const wait = (p, ms) => p.waitForTimeout(ms);
+(async () => {
+  const b = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+  const p = await b.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
+  await p.goto('file://' + file);
+  await wait(p, 2500);
+  await p.evaluate(() => lastPass.start('play'));
+  await wait(p, 5000);
+  await p.evaluate(() => { lastPass.jump(1200 + 5520 - 150); lastPass.game.wasWindow = true; });
+  const f = await p.evaluate(() => lastPass.front());
+  const cdp = await p.context().newCDPSession(p);
+  await cdp.send('Profiler.enable');
+  const out = [];
+  for (const d of [20, 8, 3.6, 1.5, 0.6, 0.15]) {
+    await p.evaluate(([x, y, d]) => lastPass.lookCell(x, y, d), [f.x, f.y, d]);
+    await wait(p, 6000);
+    await cdp.send('Profiler.start');
+    await wait(p, 4000);
+    const { profile } = await cdp.send('Profiler.stop');
+    const self = new Map();
+    const dt = profile.timeDeltas;
+    const byId = new Map(profile.nodes.map((n) => [n.id, n]));
+    for (let i = 0; i < profile.samples.length; i++) {
+      const n = byId.get(profile.samples[i]);
+      const key = `${n.callFrame.functionName || '(anon)'}`;
+      self.set(key, (self.get(key) || 0) + (dt[i] || 0) / 1000);
+    }
+    const total = [...self.values()].reduce((a, x) => a + x, 0); const busy = total - (self.get('(idle)') || 0) - (self.get('(program)') || 0);
+    const top = [...self.entries()].filter(([k]) => k !== '(idle)' && k !== '(program)' && k !== '(root)').sort((a, b) => b[1] - a[1]).slice(0, 10).map(([k, v]) => `${k} ${(100 * v / busy).toFixed(1)}%`);
+    const info = await p.evaluate(() => ({ fps: +lastPass.fps().toFixed(1), cpu: +lastPass.cpu().toFixed(1), sim: +lastPass.game.stepMs.toFixed(1), gpu: lastPass.gpu(), agents: lastPass.game.street ? lastPass.game.street.agents.length : 0 }));
+    const idle = ((self.get('(idle)') || 0) / total * 100).toFixed(0);
+    const row = { d, ...info, idlePct: idle, top };
+    console.log(JSON.stringify(row));
+    out.push(row);
+  }
+  if (process.argv[3]) fs.writeFileSync(process.argv[3], JSON.stringify(out, null, 1));
+  await b.close();
+})();

@@ -1111,6 +1111,8 @@ setTimeout(() => roadNet(), 800);
   blips: () => blips,
   /** Average time per frame spent in our own code (ms), without the graphics card. */
   cpu: () => cpuAvg,
+  /** Test bot: what the graphics card was asked to draw last frame. */
+  gpu: () => ({ calls: px.renderer.info.render.calls, tris: px.renderer.info.render.triangles, geos: px.renderer.info.memory.geometries, tex: px.renderer.info.memory.textures }),
   jump: (seconds: number) => {
     game.setZone(null);
     while (game.t < seconds) {
