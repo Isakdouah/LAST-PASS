@@ -6,7 +6,7 @@ import mapFile from '../data/minneapolis.json';
 import detailFile from '../data/detail.json';
 import { outside } from '../sim/street';
 import { inWindow, localTime, nightOver, passIndex, PASSES, rateAt, realSeconds, untilWindow, fmt } from './clock';
-import { createHoldouts, Holdouts, insideDead, sheltered, stepHoldouts, KINDS, pressure as holdPressure } from './holdouts';
+import { adviseLightsOut, createHoldouts, Holdout, Holdouts, insideDead, sheltered, stepHoldouts, KINDS, pressure as holdPressure } from './holdouts';
 import { createRadio, Group, nextLine, patch, Radio, stepRadio, tuned, warn, DIAL } from './radio';
 import { DetailFile, Detail, loadDetail, query, TILE } from '../map/detail';
 import { CityMap, loadMap, MapFile } from '../map/loadMap';
@@ -55,6 +55,23 @@ export const places: NamedPlace[] = cleanPlaces((detailFile as unknown as Detail
 export const city: CityMap = loadMap(mapFile as unknown as MapFile, places);
 export const det: Detail = loadDetail(detailFile as unknown as DetailFile);
 /** The buildings, for fire (blaze.ts). */
+/** Which map building a holdout is in (the biggest one near its spot), and its storeys. */
+function placeHoldout(h: Holdout) {
+  const b = det.buildings;
+  let best = -1, score = 0;
+  for (const k of query(b, h.x - 1, h.y - 1, h.x + 1, h.y + 1)) {
+    if (b.meta[k] < 1) continue;
+    const w = (b.box[k * 4 + 2] - b.box[k * 4]) * 78.7, d = (b.box[k * 4 + 3] - b.box[k * 4 + 1]) * 81.3;
+    const cx = (b.box[k * 4] + b.box[k * 4 + 2]) / 2, cy = (b.box[k * 4 + 1] + b.box[k * 4 + 3]) / 2;
+    const sc = (w * d * Math.min(b.meta[k], 40)) / (1 + Math.hypot(cx - h.x, cy - h.y) * 2);
+    if (sc > score) (score = sc), (best = k);
+  }
+  h.bid = best;
+  // Storeys: about 3.2 m each (a guess); flats at least 3, a station at least 2.
+  const ht = best >= 0 ? b.meta[best] : 10;
+  h.floors = Math.max(h.kind === 'apartments' ? 3 : 2, Math.min(20, Math.round(ht / 3.2)));
+}
+
 export const blazeMap: BlazeMap = { shapes: det.buildings, cellX: 78.7, cellY: 81.3, query: (x0, y0, x1, y1) => query(det.buildings, x0, y0, x1, y1) };
 export const GW = city.width;
 export const GH = city.height;
@@ -535,6 +552,7 @@ export class Session {
     this.headcast = null;
     this.resp = createResponders(places, this.world);
     this.holds = createHoldouts(places, this.world);
+    for (const h of this.holds.list) placeHoldout(h);
     this.air = AIR;
     this.airPass = -1;
     this.holdLog = [];
@@ -1443,7 +1461,7 @@ export class Session {
     for (const h of this.holds.list) {
       if (Math.hypot(h.x - x, h.y - y) > radius) continue;
       h.seenAt = this.t;
-      h.seen = { people: h.people, state: h.state, pressure: holdPressure(h, this.world), ammo: h.ammo };
+      h.seen = { people: h.people, state: h.state, pressure: holdPressure(h, this.world), ammo: h.ammo, lost: h.lostFloors ?? 0, floors: h.floors, lights: h.lights, sos: h.sos };
     }
   }
   /** SPEAK: on every channel near a holdout you have seen: "go to ...". People nearby decide;
@@ -1460,6 +1478,22 @@ export class Session {
     const k = KINDS[h.kind];
     this.say('You, on every channel', `If you're near ${h.name}: go there now, they have the doors shut and ${h.armed >= 5 ? 'guns' : 'room'}. Stay off the main roads.`, 6);
     return `Routing people to the ${k.label}. You will see the result next pass.`;
+  }
+  /** SPEAK: "kill your lights, they come to them." Their call: police mostly do, a hospital
+   *  mostly cannot. One hour. */
+  doLightsOut(id: number): string {
+    const h = this.holds.list[id];
+    if (!h) return '';
+    if (!this.radioUp()) return 'No line of sight. The radio only reaches Minneapolis during a pass.';
+    if (h.state === 'fallen') return `${h.name} has fallen.`;
+    if (!h.seen || this.t - h.seenAt > 10 * 60) return `Look at ${h.name} first (telescope down over it).`;
+    if (!this.spendAir()) return '';
+    this.say('You, to ' + h.name, `Kill your lights. All of them. They come to lit windows. Keep it dark for an hour.`, 6);
+    const took = adviseLightsOut(h, this.t, Math.random());
+    this.holdLog.push({ t: this.t, id: h.id, text: `${localTime(this.t)} You told ${h.name} to go dark${took ? '' : '; they kept their lights on'}.` });
+    if (!took) this.say(h.name, h.kind === 'hospital' ? `"We can't. We've got patients on machines in here."` : `"Copy... we'll think about it."`, 6);
+    else this.say(h.name, `"Copy. Going dark."`, 5);
+    return took ? `${h.name} went dark. You will see if it helped next pass.` : `${h.name} kept the lights on. Their call.`;
   }
   /** Top spots where the dead and the living meet right now (what you see from orbit). */
   private hotCache: { tick: number; n: number; list: { x: number; y: number; dead: number; living: number; name: string }[] } | null = null;

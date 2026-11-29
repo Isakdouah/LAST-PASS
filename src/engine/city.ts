@@ -158,13 +158,15 @@ void main() {
 // ---------- buildings ----------
 const BLD_V = /* glsl */ `${LOG_V}
 attribute float aU; attribute float aSeed; attribute float aH; attribute float aK; attribute float aLift; attribute float aBid;
-varying vec3 vW; varying vec3 vN; varying float vU; varying float vSeed; varying float vH; varying float vK; varying vec4 vBurn; varying float vY;
-uniform float terrOn; uniform sampler2D burnTex; uniform float burnW;
+varying vec3 vW; varying vec3 vN; varying float vU; varying float vSeed; varying float vH; varying float vK; varying vec4 vBurn; varying float vY; varying vec4 vHold;
+uniform float terrOn; uniform sampler2D burnTex; uniform sampler2D holdTex; uniform float burnW;
 void main() {
   vU = aU; vSeed = aSeed; vH = aH; vN = normal; vK = aK;
   // This building's fire (blaze.ts): r heat, g char, b fallen in, a gutted shell.
   float bid = floor(aBid + 0.5);
   vBurn = texelFetch(burnTex, ivec2(int(mod(bid, burnW)), int(floor(bid / burnW))), 0);
+  // A holdout (holdouts.ts): r lights on, g floors the dead hold (/32), b fighting, a = 1.
+  vHold = texelFetch(holdTex, ivec2(int(mod(bid, burnW)), int(floor(bid / burnW))), 0);
   vec3 p = position;
   vY = p.y;
   if (vBurn.b > 0.0) {
@@ -181,7 +183,7 @@ void main() {
 }`;
 const BLD_F = /* glsl */ `${LOG_F}
 uniform sampler2D over; uniform sampler2D overS; uniform vec2 grid; uniform vec2 cellM; uniform float time; uniform float thermal; uniform float areaFire;
-varying vec3 vW; varying vec3 vN; varying float vU; varying float vSeed; varying float vH; varying float vK; varying vec4 vBurn; varying float vY;
+varying vec3 vW; varying vec3 vN; varying float vU; varying float vSeed; varying float vH; varying float vK; varying vec4 vBurn; varying float vY; varying vec4 vHold;
 ${HASH}
 ${LIGHT_PARS}
 void main() {
@@ -276,9 +278,22 @@ void main() {
     float awake = o.a < 0.19 ? o.a / 0.177 : 0.0;
     float lit = step(r, (0.06 + 0.5 * awake) * (1.0 - dark));
     if (shop && vW.y < 3.0) lit = step(0.35, h21(vec2(floor(vU / 4.2), seed * 3.0))) * (1.0 - dark); // shops leave lights on
+    float flash = 0.0;
+    if (vHold.a > 0.5) {
+      // A holdout: most windows lit, or all dark when they hide. The floors the dead hold
+      // are dark; on the floor they are fighting for, muzzle flashes window to window.
+      float lost = floor(vHold.g * 32.0 + 0.5);
+      float hf = floor(vW.y / fh);
+      lit = vHold.r > 0.5 ? step(r, 0.7) * (1.0 - dark * 0.7) : 0.0;
+      if (hf < lost) lit = 0.0;
+      float tf = floor(time * 9.0);
+      if (abs(hf - lost) < 0.5 || (vHold.b > 0.6 && abs(hf - lost - 1.0) < 0.5))
+        flash = step(1.0 - 0.22 * vHold.b, h21(vec2(cl * 3.1 + hf * 17.0 + seed * 40.0, tf)));
+    }
     vec3 glass = vec3(0.05, 0.06, 0.10);
     vec3 lamp = mix(vec3(1.0, 0.78, 0.42), vec3(0.75, 0.85, 1.0), step(0.85, h21(vec2(cl, fl + seed))));
     vec3 wc = mix(glass, lamp * (0.7 + 0.3 * r), lit);
+    wc = mix(wc, vec3(1.0, 0.9, 0.55) * 1.8, flash); // muzzle flash: hot yellow-white
     // Burnt: the glass is gone, black holes. Burning: windows glow and flicker orange,
     // more of them as the fire takes the building (floor by floor, from the bottom).
     wc = mix(wc, vec3(0.02, 0.018, 0.016), step(0.35, charv));
@@ -578,6 +593,9 @@ export class CityLayer {
   private burnSeen = new Set<number>();
   private burnOf: Blaze | null = null;
   private burnT = 0;
+  private holdTex: THREE.DataTexture;
+  private holdData: Uint8Array;
+  private holdT = 0;
   private shared: Record<string, THREE.IUniform>;
   private base: THREE.Mesh;
   private baseMat: THREE.ShaderMaterial;
@@ -642,6 +660,11 @@ export class CityLayer {
     this.burnTex.magFilter = this.burnTex.minFilter = THREE.NearestFilter;
     this.burnTex.flipY = false;
     this.burnTex.needsUpdate = true;
+    this.holdData = new Uint8Array(this.burnData.length);
+    this.holdTex = new THREE.DataTexture(this.holdData, BURN_W, Math.ceil(det.buildings.count / BURN_W), THREE.RGBAFormat);
+    this.holdTex.magFilter = this.holdTex.minFilter = THREE.NearestFilter;
+    this.holdTex.flipY = false;
+    this.holdTex.needsUpdate = true;
     this.light = new LightField();
     this.shared = {
       ...this.light.uniforms(),
@@ -654,6 +677,7 @@ export class CityLayer {
       deadView: { value: 0 },
       areaFire: { value: 1 },
       burnTex: { value: this.burnTex },
+      holdTex: { value: this.holdTex },
       burnW: { value: BURN_W },
       ...terrainUniforms(HALF_W, HALF_H),
     };
@@ -841,6 +865,27 @@ export class CityLayer {
     this.burnTex.needsUpdate = true;
   }
 
+  /** Copy each holdout's lights, lost floors and fighting into the picture (4 times a second). */
+  private updateHolds(s: Session, time: number) {
+    if (time - this.holdT < 0.25 && time >= this.holdT) return;
+    this.holdT = time;
+    const d = this.holdData;
+    let any = false;
+    for (const h of s.holds.list) {
+      const k = h.bid ?? -1;
+      if (k < 0) continue;
+      const j = k * 4;
+      const v = h.state === 'fallen' || h.people < 1
+        ? [0, 0, 0, 0]
+        : [Math.round((h.lights ?? 1) * 255), Math.min(255, (h.lostFloors ?? 0) * 8), Math.round(Math.min(1, h.fight ?? 0) * 255), 255];
+      if (d[j] !== v[0] || d[j + 1] !== v[1] || d[j + 2] !== v[2] || d[j + 3] !== v[3]) {
+        d[j] = v[0], d[j + 1] = v[1], d[j + 2] = v[2], d[j + 3] = v[3];
+        any = true;
+      }
+    }
+    if (any) this.holdTex.needsUpdate = true;
+  }
+
   /** Copy the city numbers into the overlay picture (fire, dead, living, power). */
   updateOverlay(s: Session) {
     const w = s.world, f = s.fires.fire, o = this.over;
@@ -874,6 +919,7 @@ export class CityLayer {
     this.frameNo++;
     this.shared.time.value = time;
     this.updateBurn(s, time);
+    this.updateHolds(s, time);
     // From high up a burning block shows as a glow; close in, only the buildings burn.
     this.shared.areaFire.value = THREE.MathUtils.smoothstep(d, 2.0, 4.0);
     this.baseMat.uniforms.alpha.value = this.alpha;
@@ -1533,6 +1579,17 @@ export class CityLayer {
         // Fire light from below on young smoke; old smoke is ash grey-brown.
         const lit = Math.max(0, 1 - (sm.alt - 4) / (12 + 22 * sm.heat)) * sm.heat;
         add(p.x, sm.alt, p.z, -(6 + sm.age * 0.9 + 6 * sm.heat), shade * 1.1 + lit * 0.5, shade * 1.02 + lit * 0.17, shade * 0.95 + lit * 0.03, 0.55 * fade * this.alpha);
+      }
+      // SOS from a holdout roof: a flashlight, dot dot dot, dash dash dash, dot dot dot.
+      const SOS = '10101000111011101110001010100000000';
+      const on = SOS[Math.floor(time / 0.22) % SOS.length] === '1';
+      for (const h of s.holds.list) {
+        if (!h.sos || h.state === 'fallen' || (h.bid ?? -1) < 0 || !on) continue;
+        if (Math.hypot(h.x - look.x, h.y - look.y) > Math.max(8, d * 12)) continue;
+        const sh = det.buildings, k = h.bid!;
+        cellToLocal((sh.box[k * 4] + sh.box[k * 4 + 2]) / 2, (sh.box[k * 4 + 1] + sh.box[k * 4 + 3]) / 2, p);
+        add(p.x, sh.meta[k] + 1.6, p.z, Math.max(3, d * 10), 1.0, 1.0, 0.92, 1.0);
+        add(p.x, sh.meta[k] + 1.6, p.z, Math.max(12, d * 40), 1.0, 0.95, 0.8, 0.22);
       }
       // Flames on each burning building near where we look: out of the windows while it
       // takes hold, through the roof when it is flat out.

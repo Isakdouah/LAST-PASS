@@ -1054,6 +1054,12 @@ callsEl.addEventListener('pointerdown', (e) => {
   e.stopPropagation();
   const act = el.dataset.act!, x = Number(el.dataset.x), y = Number(el.dataset.y);
   if (act === 'look') flyTo(x, y, 0.9);
+  if (act === 'dark') {
+    handAct.talk = 3;
+    const msg = game.doLightsOut(Number(el.dataset.id));
+    if (msg) hud.say('', msg, 5);
+    callsKey = '';
+  }
   if (act === 'route') {
     handAct.talk = 3;
     const msg = game.doRoute(Number(el.dataset.id));
@@ -1075,10 +1081,13 @@ function updateCalls(now: number) {
   for (const q of seen.slice(0, 5)) {
     const v = q.seen!;
     const ago = Math.round((game.t - q.seenAt) / 60);
-    const door = v.pressure > 40 ? '<span class="dead">dead at the door</span>' : v.pressure > 5 ? '<span class="scared">dead close</span>' : 'quiet';
+    const door = v.sos ? '<span class="dead">on the roof · SOS</span>' : (v.lost ?? 0) > 0 ? `<span class="dead">dead inside, floor ${v.lost} of ${v.floors}</span>` : v.pressure > 40 ? '<span class="dead">dead at the door</span>' : v.pressure > 5 ? '<span class="scared">dead close</span>' : 'quiet';
+    const dark = (q.lightsOutUntil ?? -1) > game.t;
+    const lights = dark ? ' · dark' : (v.lights ?? 1) > 0.5 ? ' · lights on' : '';
     const routed = q.routedUntil > game.t ? ' <span class="mark">· routing</span>' : '';
-    h += `<div class="cr"><span class="cn" data-act="look" data-x="${q.x}" data-y="${q.y}">${q.kind === 'precinct' ? '■' : q.kind === 'station' ? '▲' : q.kind === 'hospital' ? '✚' : '▣'} ${esc(q.name)}</span><br><span class="cd">${Math.round(v.people)} inside · ${door}${v.ammo < 40 && v.people > 0 ? ' · rounds low' : ''} · seen ${ago < 1 ? 'now' : ago + ' min ago'}${routed}</span>`;
+    h += `<div class="cr"><span class="cn" data-act="look" data-x="${q.x}" data-y="${q.y}">${q.kind === 'precinct' ? '■' : q.kind === 'station' ? '▲' : q.kind === 'hospital' ? '✚' : '▣'} ${esc(q.name)}</span><br><span class="cd">${Math.round(v.people)} inside · ${door}${v.ammo < 40 && v.people > 0 ? ' · rounds low' : ''} ${lights} · seen ${ago < 1 ? 'now' : ago + ' min ago'}${routed}</span>`;
     if (q.routedUntil <= game.t) h += ` <span class="btn" data-act="route" data-id="${q.id}" title="Tell people nearby to go there (1 air time)">Route people here</span>`;
+    if (!dark && (v.lights ?? 1) > 0.5) h += ` <span class="btn" data-act="dark" data-id="${q.id}" title="Tell them to turn the lights off: the dead come to lit windows (1 air time). Their call.">Lights out</span>`;
     h += `</div>`;
   }
   for (const q of lost.slice(0, 2)) h += `<div class="cr lost">✕ ${esc(q.name)} · fell</div>`;
@@ -1161,6 +1170,8 @@ setTimeout(() => roadNet(), 800);
     game.wasWindow = inWindow(game.t);
   },
   key: (k: string) => window.dispatchEvent(new KeyboardEvent('keydown', { key: k })),
+  /** Test bot: a map building's box (cells). */
+  bldBox: (k: number) => (k >= 0 ? Array.from(det.buildings.box.slice(k * 4, k * 4 + 4)) : null),
   /** Test bot: the centre (cells) of the n-th hottest burning building, or null. */
   fire: (n = 0, houses = false) => {
     const B = game.blaze, b = det.buildings.box;

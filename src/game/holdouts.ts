@@ -12,7 +12,7 @@ import type { NamedPlace } from '../map/places';
 import type { World } from '../sim/outbreak';
 
 export type HoldKind = 'precinct' | 'station' | 'apartments' | 'hospital';
-export type HoldState = 'open' | 'holding' | 'fallen';
+export type HoldState = 'open' | 'holding' | 'roof' | 'fallen';
 
 export interface Holdout {
   id: number;
@@ -44,9 +44,28 @@ export interface Holdout {
   /** Game time you last looked at it (telescope low over it during a pass). */
   seenAt: number;
   /** What it looked like then (what you know). */
-  seen: { people: number; state: HoldState; pressure: number; ammo: number } | null;
+  seen: { people: number; state: HoldState; pressure: number; ammo: number; lost?: number; floors?: number; lights?: number; sos?: boolean } | null;
   /** The dead put down from the walls. */
   downed: number;
+  // Inside the building (Draft 14). Optional so old saves and tests still work.
+  /** Storeys (from the map building; 3 if unknown). */
+  floors?: number;
+  /** Which map building it is (for the picture), -1 if none. */
+  bid?: number;
+  /** 0..1 lights on inside now. */
+  lights?: number;
+  /** Until this game time they keep the lights off (your advice, if they took it). */
+  lightsOutUntil?: number;
+  /** The door is broken: the dead come up the stairs. */
+  breached?: boolean;
+  /** Floors the dead hold, from the ground up. */
+  lostFloors?: number;
+  /** 0..1 how far the dead are into the floor being fought for. */
+  push?: number;
+  /** 0..1 how hard the fighting inside is right now (muzzle flashes in the windows). */
+  fight?: number;
+  /** On the roof, signalling for help. */
+  sos?: boolean;
 }
 
 export interface Holdouts {
@@ -65,6 +84,45 @@ export const KINDS: Record<HoldKind, { fort: number; cap: number; screen: number
 };
 
 const nbr8 = [-1, 0, 1];
+
+/** Indoor fighting (guesses, to be checked in play). Close range in a hallway is easier to hit
+ *  than a running shape in a dark street; in the dark inside it is worse; trained police and
+ *  firefighters do better; and the last floor or the roof, with nowhere left to go, best. */
+export const INDOOR = {
+  /** Head-hit share per shot, lights on / lights off. */
+  lit: 0.45,
+  dark: 0.3,
+  /** Added for police and firefighters. */
+  trained: 0.1,
+  /** Added on the last floor or the roof (a final stand: steady, close, every shot counts). */
+  final: 0.15,
+  /** How many of the dead the stairwell lets at the defenders at once. */
+  stairs: 6,
+  /** Most shooters who can hold one stairwell. */
+  shooters: 8,
+  /** How many come through the roof door at once. */
+  roofDoor: 3,
+};
+
+/** Will they keep the lights off when you tell them to? (Guesses: police and firefighters
+ *  listen; a hospital needs its lights for the patients.) */
+export const LIGHTS_TAKE: Record<HoldKind, number> = { precinct: 0.9, station: 0.85, apartments: 0.6, hospital: 0.3 };
+
+/** SPEAK: "turn the lights off." Their call; `roll` 0..1. Returns whether they took it. */
+export function adviseLightsOut(h: Holdout, t: number, roll: number, minutes = 60): boolean {
+  if (h.state === 'fallen' || roll >= LIGHTS_TAKE[h.kind]) return false;
+  h.lightsOutUntil = t + minutes * 60;
+  return true;
+}
+
+/** Are the lights on in there now (0..1)? People keep them on until the dead are close;
+ *  police and firefighters put them out first; a hospital keeps its lights for the patients. */
+export function lightsFor(h: Holdout, z: number, t: number): number {
+  if ((h.lightsOutUntil ?? -1) > t) return 0;
+  if (h.kind === 'hospital') return 1;
+  if (h.kind === 'apartments') return z > 30 ? 0.35 : 0.85;
+  return z > 8 ? 0 : 1;
+}
 
 /** The places that can become holdouts: every precinct, fire station and hospital, and the
  *  densest blocks of flats (from the census numbers), spaced apart. */
@@ -204,11 +262,29 @@ export function stepHoldouts(H: Holdouts, w: World, t: number, dark: number, see
     h.peak = Math.max(h.peak, h.people);
     if (h.people < 1) continue;
 
+    // Lights: lit windows in a dark city draw the dead from the streets around (and noise).
+    const lit = (h.lights = lightsFor(h, z, t));
+    if (lit > 0 && dark > 0.3) {
+      const pull = 0.04 * lit * dark;
+      for (const dy of nbr8)
+        for (const dx of nbr8) {
+          if (!dx && !dy) continue;
+          const x = cx + dx, y = cy + dy;
+          if (x < 0 || y < 0 || x >= W || y >= w.height) continue;
+          const j = y * W + x;
+          if (!w.land[j]) continue;
+          const d = w.infected[j] * pull;
+          w.infected[j] -= d;
+          w.infected[ci] += d;
+        }
+    }
+    let fight = 0;
+
     // 2. Boards go up while it is quiet enough to work.
     h.boards = Math.min(1, h.boards + (z < 5 ? 0.03 : 0.008) * Math.min(1, h.people / 20));
 
     // 3. Shooting from the windows: pooled rounds, the armed take turns.
-    if (z > 0 && h.armed > 0 && h.ammo > 0) {
+    if (z > 0 && h.armed > 0 && h.ammo > 0 && !h.breached) {
       const shooters = Math.min(h.armed, 12 + h.armed * 0.2); // only so many windows
       const shots = Math.min(h.ammo, shooters * 3);
       const p = Math.max(0.05, (0.35 - 0.15 * dark) * (0.7 + 0.6 * h.know));
@@ -234,39 +310,101 @@ export function stepHoldouts(H: Holdouts, w: World, t: number, dark: number, see
       w.noise[ci] += shots; // and it draws more of them
       w.stats.shots += shots;
       h.know = Math.min(1, h.know + 0.01 * (1 - h.know));
+      fight = Math.min(0.5, shots / 80);
     }
 
-    // 4. From the inside: the bitten turn (about an hour after the bite), and someone has to
-    //    deal with it in a crowded room. Crowding makes it worse.
+    // 4. The bitten turn (about an hour after the bite), among the living.
     if (h.hidden > 0) {
       const turn = h.hidden * 0.03;
       h.hidden -= turn;
       h.people -= turn;
       h.inside += turn;
     }
-    if (h.inside > 0) {
-      const crowd = Math.max(1, h.people / h.cap);
-      const put = Math.min(h.inside, (h.armed * 0.4 + h.people * 0.04) * (0.5 + h.know) / crowd);
-      const bites = Math.min(h.people, h.inside * 0.5 * crowd);
-      h.inside -= put;
-      w.fallen[ci] += put;
-      h.people -= bites;
-      h.inside += bites;
-      h.armed = Math.min(h.armed, h.people);
-      h.hidden = Math.min(h.hidden, h.people);
-    }
 
-    // 5. Does it break? The dead at the door against what the place can stand; or from the
-    //    inside, when too many have turned in there.
+    // 5. Does the door break? The dead at the door against what the place can stand.
     const def = defence(h);
     const breakIn = z > def ? Math.min(0.5, ((z - def) / (def + 10)) * 0.3) : 0;
-    const fromInside = h.inside > 3 + h.people * 0.15;
-    if (fromInside || r() < breakIn) {
-      fall(h, w, ci, t, fromInside, say);
+    if (!h.breached && r() < breakIn) {
+      h.breached = true;
+      say(`${h.name}: "They're through the door! Everyone upstairs, hold the stairs!"`);
+    }
+    if (h.breached) {
+      // They come in through the broken door, as many as are pushing at it.
+      const come = Math.min(w.infected[ci], 2 + 0.15 * w.infected[ci]);
+      w.infected[ci] -= come;
+      h.inside += come;
+    }
+
+    // 6. Inside: floor by floor. The stairwell lets only a few at the defenders at once.
+    if (h.inside > 0.01) fight = Math.max(fight, indoorFight(h, w, ci, say));
+    h.fight = fight;
+    if (h.people < 1) {
+      fall(h, w, ci, t, !h.breached, say);
       ev.fell.push(h);
+      continue;
+    }
+    // Quiet again inside: they shut the door, and later take the floors back.
+    if (h.inside < 0.5) {
+      w.fallen[ci] += h.inside;
+      h.inside = 0;
+      if (h.breached && z < def * 0.5) h.breached = false;
+      if (!h.breached && (h.lostFloors ?? 0) > 0 && r() < 0.05) {
+        h.lostFloors = (h.lostFloors ?? 0) - 1;
+        if (h.state === 'roof') (h.state = 'holding'), (h.sos = false);
+      }
     }
   }
   return ev;
+}
+
+/** One minute of the fight inside. Returns how hard it was (0..1). */
+function indoorFight(h: Holdout, w: World, ci: number, say: (text: string) => void): number {
+  const floors = Math.max(1, h.floors ?? 3);
+  const lost = h.lostFloors ?? 0;
+  const roof = h.state === 'roof';
+  const final = roof || lost >= floors - 1;
+  const trained = h.kind === 'precinct' || h.kind === 'station';
+  const p = ((h.lights ?? 1) > 0.5 ? INDOOR.lit : INDOOR.dark) * (0.7 + 0.6 * h.know) + (trained ? INDOOR.trained : 0) + (final ? INDOOR.final : 0);
+  // Packed into the floors still held: panic in the hallways, nobody can swing or aim.
+  const crowd = Math.min(3, Math.max(1, h.people / Math.max(1, (h.cap * Math.max(1, floors - lost)) / floors)));
+  // On the roof only the one door: a few at a time, until it gives way.
+  const door = roof && (h.push ?? 0) < 1;
+  const front = Math.min(h.inside, door ? INDOOR.roofDoor : INDOOR.stairs * crowd);
+  const sh = Math.max(0, Math.min(h.armed, h.ammo / 3, INDOOR.shooters));
+  const shots = sh * 3;
+  const shot = Math.min(front, shots * Math.min(0.95, p) * 0.5);
+  // Everyone else with what they have: bats, axes, a fire extinguisher.
+  const hands = Math.min(front - shot, Math.max(0, h.people - sh) * 0.02 * (0.5 + h.know) * (final ? 1.5 : 1) / crowd);
+  const kills = shot + hands;
+  h.inside -= kills;
+  w.fallen[ci] += kills;
+  h.downed += kills;
+  h.ammo = Math.max(0, h.ammo - shots);
+  w.stats.shots += shots;
+  // The ones not stopped bite.
+  const left = front - kills;
+  const bites = Math.min(h.people, left * 0.3 * crowd);
+  h.people -= bites;
+  h.inside += bites;
+  h.armed = Math.min(h.armed, h.people);
+  h.hidden = Math.min(h.hidden, h.people);
+  // They take the floor when they are not stopped; the living go up one.
+  const before = h.push ?? 0;
+  h.push = before + (left / (12 + sh * 3 + Math.min(h.people, 200) * 0.1)) * (roof ? 0.4 : 1);
+  if (h.push >= 1 && !roof) {
+    h.push = 0;
+    h.lostFloors = lost + 1;
+    if (h.lostFloors >= floors) {
+      h.state = 'roof';
+      h.sos = true;
+      say(`${h.name}: "We're on the roof. ${Math.round(h.people)} of us. SOS, SOS, anyone who hears this-"`);
+    } else say(`${h.name}: "They've got floor ${h.lostFloors}. We're holding the stairs to ${h.lostFloors + 1}."`);
+  } else if (roof) {
+    // The roof door does not hold for ever: tired arms, a hinge bending.
+    h.push = Math.min(1, h.push + 0.015);
+    if (before < 1 && h.push >= 1) say(`${h.name}: "The door's going! The door's-"`);
+  }
+  return Math.min(1, shots / 24 + left / 8);
 }
 
 function fall(h: Holdout, w: World, ci: number, t: number, fromInside: boolean, say: (text: string) => void) {
@@ -278,13 +416,16 @@ function fall(h: Holdout, w: World, ci: number, t: number, fromInside: boolean, 
   w.armed[ci] += Math.min(h.armed, ran) * 0.5;
   w.fallen[ci] += lost;
   w.aware[ci] = 1;
-  say(fromInside ? `${h.name}: "Someone turned in here, they're inside, they're-" (static)` : `${h.name}: "They're through the door! Get upstairs! Get-" (static)`);
+  say(h.state === 'roof' ? `${h.name}: "They're on the roof. Tell my-" (static)` : fromInside ? `${h.name}: "Someone turned in here, they're inside, they're-" (static)` : `${h.name}: "They're on the stairs! Get up, get-" (static)`);
   h.people = 0;
   h.armed = 0;
   h.hidden = 0;
   h.inside = 0;
   h.state = 'fallen';
   h.fellAt = t;
+  h.sos = false;
+  h.fight = 0;
+  h.breached = false;
 }
 
 /** Living people sheltering in holdouts right now. */
