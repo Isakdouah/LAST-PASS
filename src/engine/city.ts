@@ -18,6 +18,7 @@ import { heightAt, lifted, terrainUniforms, TERRAIN_PARS } from './terrain';
 import { addHouse, box as hbox, Buf, fitHouse, K as HK } from './houses';
 import { query, Shapes, TILE } from '../map/detail';
 import { Kind, Role, Street } from '../sim/street';
+import { Blaze, BURN } from '../sim/blaze';
 import { asleepShare, outsideShare } from '../sim/outbreak';
 import { drizzle } from '../game/weather';
 
@@ -49,7 +50,7 @@ void main() {
 }`;
 const GROUND_F = /* glsl */ `${LOG_F}
 uniform sampler2D map; uniform sampler2D over; uniform sampler2D overS;
-uniform vec2 grid; uniform vec2 cellM; uniform float time; uniform float alpha; uniform float dots; uniform float thermal;
+uniform vec2 grid; uniform vec2 cellM; uniform float time; uniform float alpha; uniform float dots; uniform float thermal; uniform float areaFire;
 uniform float edgeFade; uniform float deadView;
 varying vec2 vUv; varying vec3 vW; varying float vTy;
 ${TERRAIN_PARS}
@@ -103,15 +104,19 @@ void main() {
   vec3 off = col - vec3(warm * 0.85, warm * 0.55, 0.0);
   col = mix(col, off * vec3(0.7, 0.75, 1.0), dark);
   // Fire light on the ground.
-  float f = os.r;
+  // (Only from high up: close in, each burning building lights its own surroundings.)
+  float f = os.r * areaFire;
   float flick = 0.8 + 0.2 * sin(time * 9.0 + cp.x * 3.0) * sin(time * 6.1 + cp.y * 2.0);
   col += vec3(0.9, 0.32, 0.06) * f * f * flick * 0.6;
   // Headlights and flashes on the ground (the lamp pools are painted in already).
   {
     vec2 luv = (vW.xz - lightBox.xy) / lightBox.zw;
     if (luv.x > 0.0 && luv.y > 0.0 && luv.x < 1.0 && luv.y < 1.0) {
-      float dyn = floor(texture2D(dynTex, luv).r * 4.0 + 0.35) / 4.0;
+      vec4 dt = texture2D(dynTex, luv);
+      float dyn = floor(dt.r * 4.0 + 0.35) / 4.0;
+      float fl = floor(dt.b * 4.0 + 0.35) / 4.0;
       col += vec3(1.0, 0.95, 0.82) * dyn * (0.12 + col * 2.5);
+      col += vec3(1.0, 0.42, 0.12) * fl * (0.10 + col * 2.2);
     }
   }
   // The crowd as dots (where people are not simulated one by one).
@@ -152,20 +157,31 @@ void main() {
 
 // ---------- buildings ----------
 const BLD_V = /* glsl */ `${LOG_V}
-attribute float aU; attribute float aSeed; attribute float aH; attribute float aK; attribute float aLift;
-varying vec3 vW; varying vec3 vN; varying float vU; varying float vSeed; varying float vH; varying float vK;
-uniform float terrOn;
+attribute float aU; attribute float aSeed; attribute float aH; attribute float aK; attribute float aLift; attribute float aBid;
+varying vec3 vW; varying vec3 vN; varying float vU; varying float vSeed; varying float vH; varying float vK; varying vec4 vBurn; varying float vY;
+uniform float terrOn; uniform sampler2D burnTex; uniform float burnW;
 void main() {
   vU = aU; vSeed = aSeed; vH = aH; vN = normal; vK = aK;
-  vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz;
+  // This building's fire (blaze.ts): r heat, g char, b fallen in, a gutted shell.
+  float bid = floor(aBid + 0.5);
+  vBurn = texelFetch(burnTex, ivec2(int(mod(bid, burnW)), int(floor(bid / burnW))), 0);
+  vec3 p = position;
+  vY = p.y;
+  if (vBurn.b > 0.0) {
+    // Fallen in: a low heap of what it was, a bit askew.
+    float j = fract(sin(dot(floor(p.xz * 0.7), vec2(12.9898, 78.233))) * 43758.5453);
+    p.y = p.y * mix(1.0, 0.1 + 0.08 * j, vBurn.b);
+    p.xz += (vec2(j, fract(j * 7.31)) - 0.5) * 0.8 * vBurn.b * step(0.3, position.y);
+  }
+  vec4 w = modelMatrix * vec4(p, 1.0); vW = w.xyz;
   // One lift per building (its lowest corner), walls carried 4 m into the ground on slopes.
   w.y += (aLift - (position.y < 0.01 ? 4.0 : 0.0)) * terrOn;
   gl_Position = projectionMatrix * viewMatrix * w;
   #include <logdepthbuf_vertex>
 }`;
 const BLD_F = /* glsl */ `${LOG_F}
-uniform sampler2D over; uniform sampler2D overS; uniform vec2 grid; uniform vec2 cellM; uniform float time; uniform float thermal;
-varying vec3 vW; varying vec3 vN; varying float vU; varying float vSeed; varying float vH; varying float vK;
+uniform sampler2D over; uniform sampler2D overS; uniform vec2 grid; uniform vec2 cellM; uniform float time; uniform float thermal; uniform float areaFire;
+varying vec3 vW; varying vec3 vN; varying float vU; varying float vSeed; varying float vH; varying float vK; varying vec4 vBurn; varying float vY;
 ${HASH}
 ${LIGHT_PARS}
 void main() {
@@ -176,7 +192,8 @@ void main() {
   vec2 cp = vec2(vW.x / cellM.x + grid.x * 0.5, vW.z / cellM.y + grid.y * 0.5);
   vec4 o = texture2D(over, (floor(cp) + 0.5) / grid);
   vec4 os = texture2D(overS, cp / grid);
-  float dark = smoothstep(0.2, 0.8, os.a), fire = o.r, glow = os.r;
+  float dark = smoothstep(0.2, 0.8, os.a), fire = vBurn.r, glow = os.r * areaFire;
+  float charv = vBurn.g, fallen = vBurn.b, shell = vBurn.a;
   float flick = 0.7 + 0.3 * sin(time * 11.0 + seed * 50.0) * sin(time * 7.3 + vW.y);
   // Building colours: brick, concrete, painted wood, by building.
   float k = fract(seed * 7.13);
@@ -262,8 +279,11 @@ void main() {
     vec3 glass = vec3(0.05, 0.06, 0.10);
     vec3 lamp = mix(vec3(1.0, 0.78, 0.42), vec3(0.75, 0.85, 1.0), step(0.85, h21(vec2(cl, fl + seed))));
     vec3 wc = mix(glass, lamp * (0.7 + 0.3 * r), lit);
-    // Burning: windows glow and flicker orange.
-    wc = mix(wc, vec3(1.0, 0.45, 0.1) * flick * 1.3, step(0.5, fire) * step(r, 0.8));
+    // Burnt: the glass is gone, black holes. Burning: windows glow and flicker orange,
+    // more of them as the fire takes the building (floor by floor, from the bottom).
+    wc = mix(wc, vec3(0.02, 0.018, 0.016), step(0.35, charv));
+    float reachUp = fire * (vH + 3.0) * 1.4;
+    wc = mix(wc, vec3(1.0, 0.45, 0.1) * flick * (1.0 + 0.5 * fire), step(0.05, fire) * step(r, 0.25 + 0.75 * fire) * step(vW.y, reachUp + 1.0));
     if (house) {
       // White trim round each window.
       float trim = step(0.22, f.x) * step(f.x, 0.78) * step(0.29, f.y) * step(f.y, 0.88) * step(1.0, vW.y) * step(vW.y, vH - 0.6);
@@ -272,6 +292,17 @@ void main() {
     col = mix(col, wc, win);
   }
   col += vec3(0.9, 0.3, 0.05) * glow * flick * (roof ? 0.4 : 0.5) * exp(-vW.y / 30.0);
+  // Soot: walls go black from the windows up as it burns; a gutted shell has no roof left
+  // (only a dark hole); a fallen house is a black heap with embers.
+  float soot = clamp(charv * 1.3, 0.0, 1.0);
+  col = mix(col, vec3(0.045, 0.04, 0.036) * (0.8 + 0.4 * h21(floor(vW.xz * 1.5) + floor(vW.y * 1.5))), soot * 0.9);
+  if (shell > 0.5 && roof) col = vec3(0.015, 0.013, 0.012);
+  if (fallen > 0.0) {
+    float em = step(0.93, h21(floor(vW.xz * 2.0) + floor(time * 0.7 + h21(floor(vW.xz * 2.0)) * 5.0)));
+    col = vec3(0.05, 0.045, 0.04) * (0.7 + 0.6 * h21(floor(vW.xz * 3.0))) + vec3(1.0, 0.35, 0.06) * em * 0.8;
+  }
+  // Its own fire lights the lower walls a little (the flames themselves are drawn as points).
+  if (!roof) col += vec3(1.0, 0.4, 0.08) * fire * flick * 0.1 * exp(-vY / 8.0);
   if (thermal > 0.5) col = vec3(0.08 + 0.05 * float(roof)) + vec3(0.6) * fire;
   if (thermal < 0.5) col = haze(col, vW);
   gl_FragColor = vec4(col, 1.0);
@@ -280,10 +311,14 @@ void main() {
 // ---------- soft round points (smoke, flames, flashes) ----------
 const PTS_V = /* glsl */ `${LOG_V}
 attribute float aSize; attribute vec4 aCol;
-varying vec4 vCol; uniform float scale;
+varying vec4 vCol; varying float vSmoke; varying float vSeed; uniform float scale;
 ${TERRAIN_PARS}
 void main() {
   vCol = aCol;
+  // Smoke puffs come with a negative size (they are drawn as pixel billows, not soft dots).
+  vSmoke = aSize < 0.0 ? 1.0 : 0.0;
+  vSeed = fract(abs(aSize) * 7.13 + position.x * 0.37);
+  float aSize = abs(aSize);
   vec4 pw = modelMatrix * vec4(position, 1.0);
   pw.y += terrH(pw.xz);
   vec4 mv = viewMatrix * pw;
@@ -292,11 +327,31 @@ void main() {
   #include <logdepthbuf_vertex>
 }`;
 const PTS_F = /* glsl */ `${LOG_F}
-varying vec4 vCol;
+varying vec4 vCol; varying float vSmoke; varying float vSeed;
 float bayer2(vec2 p) { vec2 q = mod(floor(p), 2.0); return (q.x * 2.0 + abs(q.y * 3.0 - q.x * 2.0)) / 4.0; }
+float bayer4(vec2 p) { return bayer2(p) * 0.25 + bayer2(floor(p * 0.5)); }
 void main() {
   #include <logdepthbuf_fragment>
-  float r = length(gl_PointCoord - 0.5) * 2.0;
+  vec2 c = gl_PointCoord - 0.5;
+  float r = length(c) * 2.0;
+  if (vSmoke > 0.5) {
+    // A billow: lumpy edge, darker underside, solid pixels that dissolve (dithered) as it thins.
+    float ang = atan(c.y, c.x);
+    float lump = 1.0 + 0.18 * sin(ang * 5.0 + vSeed * 40.0) + 0.1 * sin(ang * 9.0 - vSeed * 23.0);
+    float rr = r * lump;
+    if (rr > 1.0) discard;
+    // One flat, hard-edged blob per puff (pixel art): where puffs overlap, the smoke is thicker.
+    gl_FragColor = vec4(vCol.rgb, vCol.a);
+    return;
+  }
+  if (vCol.a > 1.5) {
+    // A flame tongue: hard-edged, narrow at the top, yellow core.
+    float w = 0.5 * (0.35 + 0.65 * (1.0 - gl_PointCoord.y));
+    if (abs(c.x) > w * 0.9 || gl_PointCoord.y < 0.05) discard;
+    float core = step(abs(c.x), w * 0.35) * step(0.45, gl_PointCoord.y);
+    gl_FragColor = vec4(mix(vCol.rgb, vec3(1.0, 0.92, 0.55), core), min(1.0, vCol.a - 2.0));
+    return;
+  }
   float a = vCol.a * (1.0 - smoothstep(0.6, 1.0, r));
   if (a < 0.02) discard;
   gl_FragColor = vec4(vCol.rgb, a);
@@ -424,6 +479,8 @@ export function parkedAt(x: number, y: number): boolean {
 setSolidProps(parkedAt);
 
 /** Run a step-by-step job to the end in one go. */
+/** Width of the per-building fire picture (one texel per building). */
+const BURN_W = 1024;
 export function drain<T>(g: Generator<void, T>): T {
   for (;;) {
     const r = g.next();
@@ -515,6 +572,12 @@ export class CityLayer {
   overTex: THREE.DataTexture;
   private overSmooth: THREE.DataTexture;
   private over: Uint8Array;
+  private burnTex: THREE.DataTexture;
+  private burnData: Uint8Array;
+  /** Buildings that have burnt (their state is copied into burnData). */
+  private burnSeen = new Set<number>();
+  private burnOf: Blaze | null = null;
+  private burnT = 0;
   private shared: Record<string, THREE.IUniform>;
   private base: THREE.Mesh;
   private baseMat: THREE.ShaderMaterial;
@@ -573,6 +636,12 @@ export class CityLayer {
     this.overSmooth.minFilter = THREE.LinearFilter;
     this.overSmooth.flipY = false;
     this.overSmooth.needsUpdate = true;
+    // Fire state per building (see BLD_V), uploaded a few times a second while things burn.
+    this.burnData = new Uint8Array(BURN_W * Math.ceil(det.buildings.count / BURN_W) * 4);
+    this.burnTex = new THREE.DataTexture(this.burnData, BURN_W, Math.ceil(det.buildings.count / BURN_W), THREE.RGBAFormat);
+    this.burnTex.magFilter = this.burnTex.minFilter = THREE.NearestFilter;
+    this.burnTex.flipY = false;
+    this.burnTex.needsUpdate = true;
     this.light = new LightField();
     this.shared = {
       ...this.light.uniforms(),
@@ -583,6 +652,9 @@ export class CityLayer {
       time: { value: 0 },
       thermal: { value: 0 },
       deadView: { value: 0 },
+      areaFire: { value: 1 },
+      burnTex: { value: this.burnTex },
+      burnW: { value: BURN_W },
       ...terrainUniforms(HALF_W, HALF_H),
     };
     // Whole-city ground picture, about 10 m per pixel.
@@ -713,6 +785,13 @@ export class CityLayer {
       uniforms: { scale: { value: 300 }, ...terrainUniforms(HALF_W, HALF_H) },
       transparent: true,
       depthWrite: false,
+      // Colour blends as usual; the picture's alpha is thinned where smoke and flames are,
+      // so the outline pass (pixel.ts) draws no hard lines through the smoke.
+      blending: THREE.CustomBlending,
+      blendSrc: THREE.SrcAlphaFactor,
+      blendDst: THREE.OneMinusSrcAlphaFactor,
+      blendSrcAlpha: THREE.ZeroFactor,
+      blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
     });
     this.pts = new THREE.Points(pg, this.ptsMat);
     this.pts.frustumCulled = false;
@@ -737,6 +816,29 @@ export class CityLayer {
       depthTest: false,
       depthWrite: false,
     });
+  }
+
+  /** Copy each building's fire into the picture (a few times a second while anything burns). */
+  private updateBurn(s: Session, time: number) {
+    const B = s.blaze;
+    if (B !== this.burnOf) {
+      this.burnOf = B;
+      this.burnData.fill(0);
+      this.burnSeen.clear();
+      this.burnTex.needsUpdate = true;
+    }
+    if (!B.dirty || time - this.burnT < 0.25) return;
+    this.burnT = time;
+    B.dirty = false;
+    for (const k of B.active) this.burnSeen.add(k);
+    const d = this.burnData;
+    for (const k of this.burnSeen) {
+      d[k * 4] = Math.round(B.heat[k] * 255);
+      d[k * 4 + 1] = Math.round(B.char[k] * 255);
+      d[k * 4 + 2] = B.state[k] === BURN.fallen ? 255 : 0;
+      d[k * 4 + 3] = B.state[k] === BURN.shell ? 255 : 0;
+    }
+    this.burnTex.needsUpdate = true;
   }
 
   /** Copy the city numbers into the overlay picture (fire, dead, living, power). */
@@ -771,6 +873,9 @@ export class CityLayer {
   update(s: Session, camLocal: THREE.Vector3, look: { x: number; y: number }, d: number, time: number, screenH: number, fovDeg: number) {
     this.frameNo++;
     this.shared.time.value = time;
+    this.updateBurn(s, time);
+    // From high up a burning block shows as a glow; close in, only the buildings burn.
+    this.shared.areaFire.value = THREE.MathUtils.smoothstep(d, 2.0, 4.0);
     this.baseMat.uniforms.alpha.value = this.alpha;
     // White dots (people outside) only fairly close; from higher up, the green spread.
     const dots = THREE.MathUtils.clamp((2.5 - d) / 1.5, 0, 1);
@@ -883,6 +988,18 @@ export class CityLayer {
               list.push({ x: v.x, z: v.z, dir: NaN, power: 1, reach: 8 });
             }
           }
+        // Each burning building lights the street round it, flickering.
+        const B = s.blaze, sh = det.buildings;
+        for (const k of B.active) {
+          const h = B.heat[k];
+          if (h < 0.1) continue;
+          const cx = (sh.box[k * 4] + sh.box[k * 4 + 2]) / 2, cy = (sh.box[k * 4 + 1] + sh.box[k * 4 + 3]) / 2;
+          if (Math.abs(cx - look.x) > 4 || Math.abs(cy - look.y) > 4) continue;
+          cellToLocal(cx, cy, v);
+          const size = Math.max((sh.box[k * 4 + 2] - sh.box[k * 4]) * CELL_X, (sh.box[k * 4 + 3] - sh.box[k * 4 + 1]) * CELL_Y);
+          const fl = 0.8 + 0.2 * Math.sin(time * 9 + k) * Math.sin(time * 5.3 + k * 0.7);
+          list.push({ x: v.x, z: v.z, dir: NaN, power: Math.min(0.85, h) * fl, reach: 10 + Math.min(size, 40) * 0.45 + 10 * h, fire: true });
+        }
         this.light.moving(list);
       }
     }
@@ -1411,30 +1528,56 @@ export class CityLayer {
       for (const sm of s.smoke) {
         cellToLocal(sm.x, sm.y, p);
         const life = sm.age / sm.life;
-        const fade = Math.min(1, sm.age / 4) * (1 - life);
-        const shade = 0.22 + 0.14 * hash(Math.floor(sm.x * 1000));
-        const lit = Math.max(0, 1 - sm.alt / 120); // fire light from below on young smoke
-        add(p.x, sm.alt, p.z, 22 + sm.age * 1.6, shade * 1.1 + lit * 0.35, shade + lit * 0.12, shade * 0.92, 0.6 * fade * this.alpha);
+        const fade = Math.min(1, sm.age / 3) * (1 - life * life);
+        const shade = 0.2 + 0.1 * hash(Math.floor(sm.x * 1000) + Math.floor(sm.y * 1000) * 7);
+        // Fire light from below on young smoke; old smoke is ash grey-brown.
+        const lit = Math.max(0, 1 - (sm.alt - 4) / (12 + 22 * sm.heat)) * sm.heat;
+        add(p.x, sm.alt, p.z, -(6 + sm.age * 0.9 + 6 * sm.heat), shade * 1.1 + lit * 0.5, shade * 1.02 + lit * 0.17, shade * 0.95 + lit * 0.03, 0.55 * fade * this.alpha);
       }
-      // Flames on burning roofs near where we look.
-      const R = Math.ceil(THREE.MathUtils.clamp(d * 14, 6, 40));
-      const f = s.fires.fire;
-      for (let y = Math.max(0, Math.floor(look.y) - R); y < Math.min(GH, look.y + R); y++)
-        for (let x = Math.max(0, Math.floor(look.x) - R); x < Math.min(GW, look.x + R); x++) {
-          const i = y * GW + x;
-          if (f[i] < 0.2) continue;
-          const nf = Math.ceil(f[i] * 14);
-          const top = Math.max(4, cellHeight[i]);
-          for (let k = 0; k < nf; k++) {
-            const h1 = hash(i * 31 + k), h2 = hash(i * 17 + k * 5), h3 = hash(i * 7 + k * 11);
-            const ph = (time * (0.9 + h1 * 1.4) + h2) % 1;
-            cellToLocal(x + 0.15 + h1 * 0.7, y + 0.15 + h2 * 0.7, p);
-            const hot = 1 - ph;
-            // Flame tongues: yellow at the base, red, then dark at the tip.
-            add(p.x + (h3 - 0.5) * 4 * ph, top * (0.6 + 0.4 * h3) + ph * (6 + 10 * f[i]), p.z, (3 + 6 * f[i]) * (1 - ph * 0.5),
-              1.0, 0.25 + 0.6 * hot * hot, 0.05 + 0.2 * hot * hot * hot, hot * 0.9 * this.alpha);
-          }
+      // Flames on each burning building near where we look: out of the windows while it
+      // takes hold, through the roof when it is flat out.
+      const R = THREE.MathUtils.clamp(d * 14, 6, 40);
+      const B = s.blaze, sh = det.buildings;
+      for (const k of B.active) {
+        const h = B.heat[k];
+        if (h < 0.08) continue;
+        const bx0 = sh.box[k * 4], by0 = sh.box[k * 4 + 1], bx1 = sh.box[k * 4 + 2], by1 = sh.box[k * 4 + 3];
+        const cx = (bx0 + bx1) / 2, cy = (by0 + by1) / 2;
+        if (Math.abs(cx - look.x) > R || Math.abs(cy - look.y) > R) continue;
+        const ht = Math.max(3, sh.meta[k]);
+        const size = Math.sqrt(Math.max(1, (bx1 - bx0) * CELL_X * (by1 - by0) * CELL_Y));
+        // From higher up, a soft glow over each burning building so a fire still reads.
+        if (d > 1.2) {
+          cellToLocal(cx, cy, p);
+          add(p.x, ht + 2, p.z, (5 + size * 0.5) * h * Math.min(2, d * 0.5), 1.0, 0.42, 0.08, Math.min(0.45, 0.13 * d) * h * this.alpha);
         }
+        // Trees right beside a house flat out catch too: flames in the crown.
+        if (h > 0.6 && d < 1.2) {
+          const tt = this.tiles.get(Math.floor(cy / TILE) * 1000 + Math.floor(cx / TILE))?.trees;
+          if (tt)
+            for (const tr of tt.list) {
+              const gx = Math.max(0, bx0 - tr.x, tr.x - bx1) * CELL_X, gy = Math.max(0, by0 - tr.y, tr.y - by1) * CELL_Y;
+              if (gx * gx + gy * gy > 36) continue;
+              cellToLocal(tr.x, tr.y, p);
+              for (let q = 0; q < 5; q++) {
+                const h1 = hash(tr.i * 13 + q + k), h2 = hash(tr.i * 7 + q * 3);
+                const ph = (time * (1 + h1) + h2) % 1, hot = 1 - ph;
+                add(p.x + (h1 - 0.5) * 4, 5 + h2 * 4 + ph * 4, p.z + (h2 - 0.5) * 4, 2.2 * (1 - ph * 0.5), 1.0, 0.25 + 0.5 * hot * hot, 0.05, 2 + hot * this.alpha);
+              }
+            }
+        }
+        const nf = Math.min(40, Math.ceil(h * (3 + size * 0.5)));
+        for (let q = 0; q < nf; q++) {
+          const h1 = hash(k * 31 + q), h2 = hash(k * 17 + q * 5), h3 = hash(k * 7 + q * 11);
+          const ph = (time * (0.9 + h1 * 1.4) + h2) % 1;
+          cellToLocal(bx0 + (bx1 - bx0) * (0.1 + 0.8 * h1), by0 + (by1 - by0) * (0.1 + 0.8 * h2), p);
+          const hot = 1 - ph;
+          // Low fire: from the windows (part way up); flat out: above the roof.
+          const base = h > 0.6 ? ht * (0.85 + 0.15 * h3) : ht * (0.2 + 0.6 * h3);
+          add(p.x + (h3 - 0.5) * 2 * ph, base + ph * (1.5 + 5 * h * h), p.z, (1.2 + 2.6 * h) * (1 - ph * 0.5),
+            1.0, 0.2 + 0.55 * hot * hot, 0.04 + 0.15 * hot * hot * hot, 2 + (0.3 + 0.7 * hot) * this.alpha);
+        }
+      }
     }
     // Drizzle near the camera (16 Oct 2009 had a little; the hours are a guess).
     const rain = drizzle(s.env().hour);
@@ -1663,16 +1806,19 @@ export function buildingGeometry(s: Shapes, x0: number, y0: number, qw = TILE, q
 export interface BldAcc {
   B: Buf;
   L: number[];
+  D: number[];
 }
-export const newBldAcc = (): BldAcc => ({ B: { P: [], N: [], U: [], S: [], H: [], K: [], I: [] }, L: [] });
+export const newBldAcc = (): BldAcc => ({ B: { P: [], N: [], U: [], S: [], H: [], K: [], I: [] }, L: [], D: [] });
 /** Add the buildings whose centres are in this box to an accumulator (built a part at a time). */
 export function* addBuildings(acc: BldAcc, s: Shapes, x0: number, y0: number, qw = TILE, qh = TILE): Generator<void, void> {
   const B = acc.B;
   const { P, N, U, S, H, I } = B;
   const L = acc.L; // lift per vertex: each building's lowest ground
-  let lift = 0;
+  let lift = 0, bid = 0;
+  const D = acc.D; // building number per vertex (fire state is looked up by it)
   const fillLift = () => {
     while (L.length < P.length / 3) L.push(lift);
+    while (D.length < P.length / 3) D.push(bid);
   };
   const v = new THREE.Vector3();
   const rp = { x: 0, y: 0, tx: 1, ty: 0 };
@@ -1702,6 +1848,7 @@ export function* addBuildings(acc: BldAcc, s: Shapes, x0: number, y0: number, qw
     }
     const sign = area > 0 ? 1 : -1;
     fillLift();
+    bid = k;
     lift = Infinity;
     for (let j = 0; j < n; j++) lift = Math.min(lift, heightAt(xs(j), ys(j)));
     const house = fitHouse(ring, h);
@@ -1819,6 +1966,7 @@ export function* bldGeometryJob(acc: BldAcc): Generator<void, THREE.BufferGeomet
   yield;
   g.setAttribute('aK', new THREE.Float32BufferAttribute(B.K, 1));
   g.setAttribute('aLift', new THREE.Float32BufferAttribute(L, 1));
+  g.setAttribute('aBid', new THREE.Float32BufferAttribute(acc.D, 1));
   yield;
   g.setIndex(I);
   yield;

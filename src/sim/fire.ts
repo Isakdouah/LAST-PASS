@@ -6,6 +6,19 @@ import { rng, World } from './outbreak';
 export interface Fires {
   fire: Float32Array; // 0..1 how hard it burns
   fuel: Float32Array; // 0..1 what is left to burn (built-up share)
+  /** Water on a cell (when the fire is simulated building by building, see blaze.ts). */
+  douse?: (cell: number, amount: number) => void;
+}
+
+/** People in a burning block flee or die (shared by the cell and building models). */
+export function fireLosses(w: World, i: number, fi: number) {
+  const loss = 0.01 * fi;
+  const h = w.healthy[i] * loss;
+  const z = w.infected[i] * loss;
+  w.healthy[i] -= h;
+  w.armed[i] *= 1 - loss;
+  w.infected[i] -= z;
+  w.fallen[i] += h + z;
 }
 
 export function createFires(buildings: Uint8Array): Fires {
@@ -54,13 +67,7 @@ export function stepFires(f: Fires, w: World, fighting: Float32Array, stations: 
         if (f.fire[j] === 0 && f.fuel[j] > 0.2 && w.land[j] && r() < 0.008 * wgt * f.fuel[j]) next[j] = 0.2;
     }
     // People in a burning block flee or die.
-    const loss = 0.01 * fi;
-    const h = w.healthy[i] * loss;
-    const z = w.infected[i] * loss;
-    w.healthy[i] -= h;
-    w.armed[i] *= 1 - loss;
-    w.infected[i] -= z;
-    w.fallen[i] += h + z;
+    fireLosses(w, i, fi);
   }
   f.fire.set(next);
 }

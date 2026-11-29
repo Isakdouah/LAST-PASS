@@ -46,8 +46,10 @@ float bayer(vec2 p) {
 }
 void main() {
   vec2 px = floor(vUv * res);
-  vec3 c = texture2D(tScene, (px + 0.5) / res).rgb;
-  if (outline > 0.5) {
+  vec4 sc = texture2D(tScene, (px + 0.5) / res);
+  vec3 c = sc.rgb;
+  // Smoke and flames thin the alpha (city.ts): no outlines through them.
+  if (outline > 0.5 && sc.a > 0.6) {
     // Outlines from depth (the depth buffer is logarithmic, so a fixed step means the same
     // distance ratio near and far). A pixel just behind a nearer object turns dark: a
     // one-pixel outline round everything. A pixel at the top edge of an object gets a

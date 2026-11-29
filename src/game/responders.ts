@@ -235,8 +235,11 @@ export function stepResponders(
           for (let dy = -1; dy <= 1; dy++)
             for (let dx = -1; dx <= 1; dx++) {
               const j = (cy + dy) * W + cx + dx;
-              if (j >= 0 && j < fires.fire.length) fires.fire[j] = Math.max(0, fires.fire[j] - (dx || dy ? 0.12 : 0.3));
+              if (j < 0 || j >= fires.fire.length) continue;
+              if (fires.douse) fires.douse(j, dx || dy ? 0.12 : 0.3);
+              else fires.fire[j] = Math.max(0, fires.fire[j] - (dx || dy ? 0.12 : 0.3));
             }
+          if (fires.douse) fires.douse(i, 0); // the block value catches up
           if (fires.fire[i] <= 0.05) (u.fires++, (u.sceneT = Math.min(u.sceneT, 0)));
         }
       }

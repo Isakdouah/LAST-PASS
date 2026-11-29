@@ -8,7 +8,7 @@ import * as THREE from 'three';
 import { Sound } from './audio';
 import { fmt, inWindow, localTime, MPLS, realSeconds, subPoint, untilWindow, passIndex, passCentre, WINDOW } from './game/clock';
 import { tuned } from './game/radio';
-import { Box, GH, GW, Mode, places, Session, CELL_X, AIR, roadNet, insideBuilding, wet } from './game/session';
+import { Box, GH, GW, Mode, places, Session, CELL_X, AIR, roadNet, insideBuilding, wet, det } from './game/session';
 import { Pixel } from './engine/pixel';
 import { Globe, cityLights } from './engine/globe';
 import { CityLayer, cellToLocal, localToCell } from './engine/city';
@@ -1161,6 +1161,15 @@ setTimeout(() => roadNet(), 800);
     game.wasWindow = inWindow(game.t);
   },
   key: (k: string) => window.dispatchEvent(new KeyboardEvent('keydown', { key: k })),
+  /** Test bot: the centre (cells) of the n-th hottest burning building, or null. */
+  fire: (n = 0, houses = false) => {
+    const B = game.blaze, b = det.buildings.box;
+    // Houses: the burning wooden house with the most burning neighbours (a street on fire).
+    const score = (k: number) => B.heat[k] + (houses ? B.active.filter((j) => Math.abs(b[j * 4] - b[k * 4]) < 1 && Math.abs(b[j * 4 + 1] - b[k * 4 + 1]) < 1).length - (det.buildings.meta[k] > 10 ? 99 : 0) : 0);
+    const l = [...B.active].sort((a, c) => score(c) - score(a));
+    const k = l[Math.min(n, l.length - 1)];
+    return k === undefined ? null : { x: (b[k * 4] + b[k * 4 + 2]) / 2, y: (b[k * 4 + 1] + b[k * 4 + 3]) / 2, burning: l.length, heat: B.heat[k] };
+  },
   front: () => {
     const w = game.world;
     let best = 0, bi = 0;

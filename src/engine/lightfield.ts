@@ -26,11 +26,15 @@ vec3 fieldLight(vec3 w, float dark) {
   if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return vec3(0.0);
   float h = max(0.0, w.y - 1.0);
   float lamp = texture2D(lampTex, uv).r * (1.0 - dark) * (0.3 + 0.7 * exp(-h / 7.0));
-  float dyn = texture2D(dynTex, uv).r * exp(-h / 4.0);
+  vec4 dt = texture2D(dynTex, uv);
+  float dyn = dt.r * exp(-h / 4.0);
+  // Fire light reaches up walls (the fire is up there too).
+  float fl = dt.b * exp(-h / 14.0);
   // Hard steps.
   lamp = floor(lamp * 5.0 + 0.35) / 5.0;
   dyn = floor(dyn * 4.0 + 0.35) / 4.0;
-  return vec3(1.0, 0.62, 0.30) * lamp * 1.5 + vec3(1.0, 0.95, 0.82) * dyn * 1.6;
+  fl = floor(fl * 4.0 + 0.35) / 4.0;
+  return vec3(1.0, 0.62, 0.30) * lamp * 1.5 + vec3(1.0, 0.95, 0.82) * dyn * 1.6 + vec3(1.0, 0.42, 0.12) * fl * 1.8;
 }
 float inField(vec3 w) {
   vec2 uv = (w.xz - lightBox.xy) / lightBox.zw;
@@ -49,6 +53,8 @@ export interface MovingLight {
   dir: number;
   power: number;
   reach: number;
+  /** Fire light (orange, kept apart in the blue channel) instead of white. */
+  fire?: boolean;
 }
 
 export class LightField {
@@ -127,8 +133,9 @@ export class LightField {
         g.scale(1, 0.42);
       }
       const gr = g.createRadialGradient(0, 0, 0, 0, 0, r * (Number.isNaN(l.dir) ? 1 : 0.6));
-      gr.addColorStop(0, `rgba(255,255,255,${Math.min(1, l.power)})`);
-      gr.addColorStop(1, 'rgba(255,255,255,0)');
+      const c = l.fire ? '0,0,255' : '255,255,0';
+      gr.addColorStop(0, `rgba(${c},${Math.min(1, l.power)})`);
+      gr.addColorStop(1, `rgba(${c},0)`);
       g.fillStyle = gr;
       g.fillRect(-r, -r, r * 2, r * 2);
       g.restore();

@@ -8,10 +8,11 @@ import { outside } from '../sim/street';
 import { inWindow, localTime, nightOver, passIndex, PASSES, rateAt, realSeconds, untilWindow, fmt } from './clock';
 import { createHoldouts, Holdouts, insideDead, sheltered, stepHoldouts, KINDS, pressure as holdPressure } from './holdouts';
 import { createRadio, Group, nextLine, patch, Radio, stepRadio, tuned, warn, DIAL } from './radio';
-import { DetailFile, Detail, loadDetail, TILE } from '../map/detail';
+import { DetailFile, Detail, loadDetail, query, TILE } from '../map/detail';
 import { CityMap, loadMap, MapFile } from '../map/loadMap';
 import { cleanPlaces, NamedPlace } from '../map/places';
-import { createFires, Fires, stepFires } from '../sim/fire';
+import { createFires, fireLosses, Fires } from '../sim/fire';
+import { Blaze, BlazeMap, blazeCells, createBlaze, douse, igniteInCell, stepBlaze } from '../sim/blaze';
 import { cloneWorld, count, DEFAULT_RULES, Env, step, World } from '../sim/outbreak';
 import { buildRoadNet, markCovered, RoadNet } from '../sim/roadnet';
 import { enterStreet, equip, Kind, leaveStreet, navWork, newAgent, stepStreet, Street } from '../sim/street';
@@ -46,11 +47,15 @@ export interface Smoke {
   alt: number;
   age: number;
   life: number;
+  /** How hard its building burnt when it left (hot smoke rises fast and glows underneath). */
+  heat: number;
 }
 
 export const places: NamedPlace[] = cleanPlaces((detailFile as unknown as DetailFile).places);
 export const city: CityMap = loadMap(mapFile as unknown as MapFile, places);
 export const det: Detail = loadDetail(detailFile as unknown as DetailFile);
+/** The buildings, for fire (blaze.ts). */
+export const blazeMap: BlazeMap = { shapes: det.buildings, cellX: 78.7, cellY: 81.3, query: (x0, y0, x1, y1) => query(det.buildings, x0, y0, x1, y1) };
 export const GW = city.width;
 export const GH = city.height;
 const policeCells = new Set(places.filter((p) => p.kind === 'police').map((p) => Math.floor(p.y) * GW + Math.floor(p.x)));
@@ -445,6 +450,9 @@ export class Session {
   mode: Mode = 'title';
   world!: World;
   fires!: Fires;
+  /** Fire, building by building (the cell values in `fires` come from it). */
+  blaze!: Blaze;
+  blazeWas = new Set<number>();
   radio!: Radio;
   street: Street | null = null;
   t = 0; // game seconds since 19:40
@@ -497,6 +505,12 @@ export class Session {
     this.mode = m;
     this.world = cloneWorld(city.world);
     this.fires = createFires(city.buildings);
+    this.blaze = createBlaze(det.buildings.count);
+    this.blazeWas = new Set();
+    this.fires.douse = (cell, amount) => {
+      if (amount > 0) douse(this.blaze, blazeMap, cell % GW, Math.floor(cell / GW), GW, amount);
+      this.blazeWas = blazeCells(this.blaze, blazeMap, GW, this.fires.fire, this.fires.fuel, this.blazeWas);
+    };
     this.radio = createRadio();
     this.street = null;
     this.t = this.acc = this.tick = 0;
@@ -692,6 +706,29 @@ export class Session {
     this.nextTalk = performance.now() + (4 + text.length / 16) * 1000 + 3000;
   }
 
+  /** Fires for one city step: fighting starts them in a house, they spread building to
+   *  building, crews at a living fire station keep the blocks round it safe, and people in a
+   *  burning block flee or die. */
+  private stepBlaze(w: World, fighting: Float32Array) {
+    const r = rng(this.tick * 13 + 5);
+    const f = this.fires;
+    for (let i = 0; i < fighting.length; i++)
+      if (fighting[i] > 0 && f.fuel[i] > 0.1 && r() < Math.min(0.01, fighting[i] * 0.0008) * f.fuel[i]) igniteInCell(this.blaze, blazeMap, i % GW, Math.floor(i / GW), GW, r());
+    stepBlaze(this.blaze, blazeMap, TICK / 60, this.tick * 31 + 7);
+    this.blazeWas = blazeCells(this.blaze, blazeMap, GW, f.fire, f.fuel, this.blazeWas);
+    for (const i of this.blazeWas) {
+      // A station with its crew alive covers the blocks within about 600 m.
+      for (const st of fireStations) {
+        if (w.healthy[st] < Math.max(5, w.infected[st])) continue;
+        if (Math.abs((st % GW) - (i % GW)) <= 8 && Math.abs(Math.floor(st / GW) - Math.floor(i / GW)) <= 8) {
+          douse(this.blaze, blazeMap, i % GW, Math.floor(i / GW), GW, 0.12);
+          break;
+        }
+      }
+      fireLosses(w, i, f.fire[i]);
+    }
+  }
+
   cityStep() {
     const world = this.world;
     const before = world.fallen.slice();
@@ -699,7 +736,7 @@ export class Session {
     const w = this.world;
     const fighting = new Float32Array(w.fallen.length);
     for (let i = 0; i < fighting.length; i++) fighting[i] = w.fallen[i] - before[i];
-    stepFires(this.fires, w, fighting, fireStations, this.tick * 13 + 5);
+    this.stepBlaze(w, fighting);
     {
       const st = this.street;
       stepResponders(this.resp, w, this.fires, this.env().hour, this.tick * 977 + 3, (a, b) => roadRoute(roadNet(), a, b), (x, y) => !!st && x >= st.x0 && y >= st.y0 && x < st.x0 + st.w && y < st.y0 + st.h, (text) => this.dispatch(text));
@@ -1350,21 +1387,32 @@ export class Session {
       this.smoke.length = 0;
       return;
     }
-    const want = 1400;
+    // A column from each burning building near where we look: puffs leave the roof, rise
+    // (fast while hot), spread, and lean over more and more downwind (from the west).
+    const want = 1600;
     const smoke = this.smoke;
-    for (let y = Math.max(0, Math.floor(b.y0) - 4); y < Math.min(GH, b.y1 + 6); y++)
-      for (let x = Math.max(0, Math.floor(b.x0) - 8); x < Math.min(GW, b.x1 + 2); x++) {
-        const f = this.fires.fire[y * GW + x];
-        if (f > 0.25 && smoke.length < want && Math.random() < f * 0.8 * Math.min(1, gameDt)) {
-          const life = 40 + Math.random() * 50;
-          const age = smoke.length < want / 2 ? Math.random() * life * 0.7 : 0;
-          smoke.push({ x: x + Math.random() + (2.2 * age) / CELL_X, y: y + Math.random(), alt: 5 + 3.5 * age, age, life });
-        }
+    const B = this.blaze, sh = det.buildings;
+    const x0 = b.x0 - 8, x1 = b.x1 + 2, y0 = b.y0 - 4, y1 = b.y1 + 4;
+    for (const k of B.active) {
+      const h = B.heat[k];
+      const cx = (sh.box[k * 4] + sh.box[k * 4 + 2]) / 2, cy = (sh.box[k * 4 + 1] + sh.box[k * 4 + 3]) / 2;
+      if (cx < x0 || cx > x1 || cy < y0 || cy > y1 || smoke.length >= want) continue;
+      const size = Math.sqrt(Math.max(1, (sh.box[k * 4 + 2] - sh.box[k * 4]) * CELL_X * (sh.box[k * 4 + 3] - sh.box[k * 4 + 1]) * CELL_Y));
+      const rate = (0.4 + h * 2.5) * (0.5 + size / 20); // puffs a second
+      let n = rate * gameDt;
+      while (n > 0 && smoke.length < want) {
+        if (n < 1 && Math.random() > n) break;
+        n--;
+        const life = 30 + Math.random() * 40;
+        smoke.push({ x: sh.box[k * 4] + Math.random() * (sh.box[k * 4 + 2] - sh.box[k * 4]), y: sh.box[k * 4 + 1] + Math.random() * (sh.box[k * 4 + 3] - sh.box[k * 4 + 1]), alt: Math.max(3, sh.meta[k]) + 1, age: 0, life, heat: h });
       }
+    }
     for (const p of smoke) {
       p.age += gameDt;
-      p.alt += 3.5 * gameDt;
-      p.x += (2.2 * gameDt) / CELL_X; // wind from the west
+      const rise = 1.2 + 4.5 * p.heat * Math.exp(-p.age / 12);
+      p.alt += rise * gameDt;
+      p.x += ((0.6 + p.alt * 0.04) * gameDt) / CELL_X; // wind from the west, stronger higher up
+      p.y += (Math.sin(p.age * 0.3 + p.life) * 0.25 * gameDt) / CELL_Y;
     }
     this.smoke = smoke.filter((p) => p.age < p.life);
   }
