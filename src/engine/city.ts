@@ -321,9 +321,17 @@ const cellHeight = (() => {
 
 interface Tile {
   key: number;
-  ground: THREE.Mesh;
-  bld: THREE.Mesh | null;
+  /** Sharp ground: built only when the tile is close enough to need it. */
+  ground: THREE.Mesh | null;
+  /** Painting the sharp ground, a quarter at a time (then it becomes \`ground\`). */
+  canvas: HTMLCanvasElement | null;
+  groundQ: number;
+  /** Buildings, added a quarter of the square at a time. */
+  bld: THREE.Group;
+  bldQ: number;
   cars: THREE.Mesh | null;
+  carsDone: boolean;
+  lampsDone: boolean;
   /** Bridge decks and piers (shown whenever the tile's buildings are). */
   bridges: THREE.Mesh | null;
   lamps: THREE.InstancedMesh | null;
@@ -766,36 +774,55 @@ export class CityLayer {
           if (dist < radiusM + tw) list.push([ty * 1000 + tx, dist]);
         }
       list.sort((a, b) => a[1] - b[1]);
-      let built = 0;
-      let treesBuilt = 0;
       const groundR = THREE.MathUtils.clamp(d * 1000 * 0.9, 500, 1600);
+      // Building map squares is slow (a tenth of a second for some). Do the nearest first and
+      // stop when this frame's share of time is used: the picture keeps moving while it loads.
+      const t0 = performance.now();
+      const budget = 6; // ms per frame
+      let jobs = 0;
+      const more = () => jobs === 0 || performance.now() - t0 < budget;
       for (const [key, dist] of list) {
         want.add(key);
-        if (dist < groundR + tw) wantGround.add(key);
+        const close = dist < groundR + tw;
+        if (close) wantGround.add(key);
         let tile = this.tiles.get(key);
-        if (!tile && built < 2) {
+        if (!tile && more()) {
           tile = this.buildTile(key);
-          built++;
+          jobs++;
         }
-        if (tile) tile.used = this.frameNo;
-        // Trees for near tiles, one tile per frame (each takes a few hundredths of a second).
-        if (tile && !tile.trees && d < 3 && dist < groundR + tw && treesBuilt < 1 && built === 0) {
+        if (!tile) continue;
+        tile.used = this.frameNo;
+        while (tile.bldQ < 4 && more()) (this.buildBldQ(tile), jobs++);
+        if (tile.bldQ < 4) continue;
+        if (!close || d >= 3.5) {
+          while (close && !tile.ground && more()) (this.buildGround(tile), jobs++);
+          continue;
+        }
+        while (!tile.ground && more()) (this.buildGround(tile), jobs++);
+        if (!tile.cars && !tile.carsDone && more()) (this.buildCars(tile), jobs++);
+        if (!tile.lamps && !tile.lampsDone && more()) (this.buildLampsFor(tile), jobs++);
+        if (!tile.trees && d < 3 && more()) {
+          const tt = performance.now();
           tile.trees = buildTrees(treeSpots(tile.key % 1000 * TILE, Math.floor(tile.key / 1000) * TILE, this.treeDensity), this.propMat, (x, y, o) => cellToLocal(x, y, o));
           for (const m of tile.trees.meshes) this.scene.add(m);
-          treesBuilt++;
+          this.tileMs.trees += performance.now() - tt;
+          jobs++;
         }
       }
+      this.tileJobs = jobs;
     }
     for (const [key, tile] of this.tiles) {
       const vis = want.has(key);
-      tile.ground.visible = wantGround.has(key);
-      if (tile.bld) tile.bld.visible = vis;
+      if (tile.ground) tile.ground.visible = wantGround.has(key);
+      tile.bld.visible = vis;
       if (tile.cars) tile.cars.visible = vis && d < 3;
       if (tile.bridges) tile.bridges.visible = vis;
       if (tile.lamps) tile.lamps.visible = vis && d < 3;
       if (tile.trees) for (const m of tile.trees.meshes) m.visible = vis && d < 3;
-      (tile.ground.material as THREE.ShaderMaterial).uniforms.dots.value = dots;
-      (tile.ground.material as THREE.ShaderMaterial).uniforms.alpha.value = this.alpha;
+      if (tile.ground) {
+        (tile.ground.material as THREE.ShaderMaterial).uniforms.dots.value = dots;
+        (tile.ground.material as THREE.ShaderMaterial).uniforms.alpha.value = this.alpha;
+      }
       if (!vis && this.frameNo - tile.used > 600) this.dropTile(tile);
     }
     this.propMat.uniforms.alpha.value = this.alpha;
@@ -1018,37 +1045,25 @@ export class CityLayer {
     cellToLocal(x0 + NC / 2, y0 + NC / 2, this.nearGround.position);
   }
 
+  /** Test bot: time spent building map squares, by part (ms, summed). */
+  tileMs = { ground: 0, tex: 0, bld: 0, cars: 0, bridges: 0, lamps: 0, trees: 0, n: 0 };
+  /** Map-square jobs done last frame. */
+  tileJobs = 0;
+  private lapT = 0;
+  private lap(k: 'ground' | 'tex' | 'bld' | 'cars' | 'bridges' | 'lamps') {
+    const t1 = performance.now();
+    this.tileMs[k] += t1 - this.lapT;
+    this.lapT = t1;
+  }
+  /** A map square's buildings and bridges (the ground, cars and lamps come when needed). */
   private buildTile(key: number): Tile {
+    this.lapT = performance.now();
+    this.tileMs.n++;
     const tx = key % 1000, ty = Math.floor(key / 1000);
     const x0 = tx * TILE, y0 = ty * TILE;
-    const PPC = 80; // pixels per cell: about 1 m per pixel
-    const c = document.createElement('canvas');
-    c.width = c.height = TILE * PPC;
-    drawGround(c.getContext('2d')!, x0, y0, TILE, TILE, PPC);
-    const tex = new THREE.CanvasTexture(c);
-    tex.colorSpace = THREE.NoColorSpace;
-    tex.anisotropy = 4;
-    tex.magFilter = THREE.NearestFilter; // crisp texels up close: pixel art, not blur
-    const g = new THREE.PlaneGeometry(TILE * CELL_X, TILE * CELL_Y, TILE * 6, TILE * 6);
-    g.rotateX(-Math.PI / 2);
-    const ground = new THREE.Mesh(g, this.groundMat(tex, 1));
-    cellToLocal(x0 + TILE / 2, y0 + TILE / 2, ground.position);
-    ground.renderOrder = -9;
-    this.scene.add(ground);
-    const bg = buildingGeometry(det.buildings, x0, y0);
-    let bld: THREE.Mesh | null = null;
-    if (bg) {
-      bld = new THREE.Mesh(bg, this.bldMat);
-      bld.renderOrder = 0;
-      this.scene.add(bld);
-    }
-    const cg = parkedCars(x0, y0);
-    let cars: THREE.Mesh | null = null;
-    if (cg) {
-      cars = new THREE.Mesh(cg, parkedMat);
-      cars.renderOrder = 0.5;
-      this.scene.add(cars);
-    }
+    const bld = new THREE.Group();
+    this.scene.add(bld);
+    this.lap('bld');
     const bgeo = bridgeGeometry(x0, y0, (x, y, o) => cellToLocal(x, y, o));
     let bridges: THREE.Mesh | null = null;
     if (bgeo) {
@@ -1056,22 +1071,94 @@ export class CityLayer {
       bridges.renderOrder = 0.3;
       this.scene.add(bridges);
     }
-    const lamps = buildLamps(lampSpots(x0, y0), this.propMat, (x, y, o) => cellToLocal(x, y, o));
-    if (lamps) this.scene.add(lamps);
-    const tile = { key, ground, bld, cars, bridges, lamps, trees: null, used: this.frameNo };
+    this.lap('bridges');
+    const tile: Tile = { key, ground: null, canvas: null, groundQ: 0, bld, bldQ: 0, cars: null, carsDone: false, bridges, lamps: null, lampsDone: false, trees: null, used: this.frameNo };
     this.tiles.set(key, tile);
     return tile;
   }
+  /** One quarter of a square's buildings. */
+  private buildBldQ(tile: Tile) {
+    this.lapT = performance.now();
+    const q = tile.bldQ++;
+    const half = TILE / 2;
+    const x0 = (tile.key % 1000) * TILE + (q % 2) * half, y0 = Math.floor(tile.key / 1000) * TILE + Math.floor(q / 2) * half;
+    const bg = buildingGeometry(det.buildings, x0, y0, half, half);
+    if (bg) {
+      const m = new THREE.Mesh(bg, this.bldMat);
+      m.renderOrder = 0;
+      tile.bld.add(m);
+    }
+    this.lap('bld');
+  }
+  /** Sharp ground painted at about 1 m per pixel, a quarter of the square per call. */
+  private buildGround(tile: Tile) {
+    this.lapT = performance.now();
+    const x0 = (tile.key % 1000) * TILE, y0 = Math.floor(tile.key / 1000) * TILE;
+    const PPC = 80; // pixels per cell: about 1 m per pixel
+    if (!tile.canvas) {
+      tile.canvas = document.createElement('canvas');
+      tile.canvas.width = tile.canvas.height = TILE * PPC;
+    }
+    const q = tile.groundQ++;
+    const half = TILE / 2, qx = (q % 2) * half, qy = Math.floor(q / 2) * half;
+    const g = tile.canvas.getContext('2d')!;
+    g.save();
+    g.beginPath();
+    g.rect(qx * PPC, qy * PPC, half * PPC, half * PPC);
+    g.clip();
+    g.translate(qx * PPC, qy * PPC);
+    drawGround(g, x0 + qx, y0 + qy, half, half, PPC);
+    g.restore();
+    this.lap('ground');
+    if (tile.groundQ < 4) return;
+    const tex = new THREE.CanvasTexture(tile.canvas);
+    tile.canvas = null;
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.anisotropy = 4;
+    tex.magFilter = THREE.NearestFilter; // crisp texels up close: pixel art, not blur
+    const pg = new THREE.PlaneGeometry(TILE * CELL_X, TILE * CELL_Y, TILE * 6, TILE * 6);
+    pg.rotateX(-Math.PI / 2);
+    const ground = new THREE.Mesh(pg, this.groundMat(tex, 1));
+    cellToLocal(x0 + TILE / 2, y0 + TILE / 2, ground.position);
+    ground.renderOrder = -9;
+    ground.visible = false;
+    this.scene.add(ground);
+    tile.ground = ground;
+    this.lap('tex');
+  }
+  private buildCars(tile: Tile) {
+    this.lapT = performance.now();
+    const x0 = (tile.key % 1000) * TILE, y0 = Math.floor(tile.key / 1000) * TILE;
+    const cg = parkedCars(x0, y0);
+    tile.carsDone = true;
+    if (cg) {
+      tile.cars = new THREE.Mesh(cg, parkedMat);
+      tile.cars.renderOrder = 0.5;
+      tile.cars.visible = false;
+      this.scene.add(tile.cars);
+    }
+    this.lap('cars');
+  }
+  private buildLampsFor(tile: Tile) {
+    this.lapT = performance.now();
+    const x0 = (tile.key % 1000) * TILE, y0 = Math.floor(tile.key / 1000) * TILE;
+    tile.lamps = buildLamps(lampSpots(x0, y0), this.propMat, (x, y, o) => cellToLocal(x, y, o));
+    tile.lampsDone = true;
+    if (tile.lamps) (tile.lamps.visible = false), this.scene.add(tile.lamps);
+    this.lap('lamps');
+  }
 
   private dropTile(t: Tile) {
-    this.scene.remove(t.ground);
-    t.ground.geometry.dispose();
-    const m = t.ground.material as THREE.ShaderMaterial;
-    m.uniforms.map.value.dispose();
-    m.dispose();
-    if (t.bld) {
+    if (t.ground) {
+      this.scene.remove(t.ground);
+      t.ground.geometry.dispose();
+      const m = t.ground.material as THREE.ShaderMaterial;
+      m.uniforms.map.value.dispose();
+      m.dispose();
+    }
+    {
       this.scene.remove(t.bld);
-      t.bld.geometry.dispose();
+      for (const m of t.bld.children) (m as THREE.Mesh).geometry.dispose();
     }
     if (t.bridges) {
       this.scene.remove(t.bridges);
@@ -1542,7 +1629,7 @@ export function drawGround(g: CanvasRenderingContext2D, x0: number, y0: number, 
 /** Extruded buildings whose centre is in tile (x0,y0): walls with an along-wall coordinate
  *  for windows, and a flat roof. Returns null when the tile has none. */
 const PARAPET = 0.9;
-export function buildingGeometry(s: Shapes, x0: number, y0: number): THREE.BufferGeometry | null {
+export function buildingGeometry(s: Shapes, x0: number, y0: number, qw = TILE, qh = TILE): THREE.BufferGeometry | null {
   const B: Buf = { P: [], N: [], U: [], S: [], H: [], K: [], I: [] };
   const { P, N, U, S, H, I } = B;
   const L: number[] = []; // lift per vertex: each building's lowest ground
@@ -1552,9 +1639,9 @@ export function buildingGeometry(s: Shapes, x0: number, y0: number): THREE.Buffe
   };
   const v = new THREE.Vector3();
   const rp = { x: 0, y: 0, tx: 1, ty: 0 };
-  for (const k of query(s, x0, y0, x0 + TILE, y0 + TILE)) {
+  for (const k of query(s, x0, y0, x0 + qw, y0 + qh)) {
     const cx = (s.box[k * 4] + s.box[k * 4 + 2]) / 2, cy = (s.box[k * 4 + 1] + s.box[k * 4 + 3]) / 2;
-    if (cx < x0 || cy < y0 || cx >= x0 + TILE || cy >= y0 + TILE) continue;
+    if (cx < x0 || cy < y0 || cx >= x0 + qw || cy >= y0 + qh) continue;
     const o = s.off[k];
     let n = s.off[k + 1] - o;
     if (n < 3) continue;

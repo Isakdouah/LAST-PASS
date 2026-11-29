@@ -26,7 +26,7 @@ import { createResponders, crewTotal, moveUnits, Responders, stepResponders, Uni
 import { Agent, AXE, M as CELL_M, pickGun, Role } from '../sim/street';
 
 export const TICK = 60; // game seconds per city-wide step (docs/tuning.md)
-export const MAX_AGENTS = 2500;
+export const MAX_AGENTS = 1800; // more would cost frame rate (29 Nov 2026 profile); each dot stands for more people
 /** Things you can say on the radio per pass (ISAK, 26 Nov 2026: about 6). */
 export const AIR = 6;
 /** Metres per map cell, east-west and north-south (the grid is not quite square). */
@@ -62,6 +62,9 @@ const fireStations = places.filter((p) => p.kind === 'fire').map((p) => Math.flo
 /** Street step length (game seconds). */
 const STREET_DT = 1 / 15;
 const OCC = 8;
+/** Every building you can see is solid, garages and sheds too (ISAK, 29 Nov 2026: people
+ *  walked through the 3 m ones). meta = height in metres. */
+const SOLID = 1;
 const SUB = 16; // 16 x 16 small squares per edge square (0.6 m: nobody stands more than half a metre into a wall)
 const occ = (() => {
   const W = GW * OCC, H = GH * OCC;
@@ -70,7 +73,7 @@ const occ = (() => {
   // Scanline fill of every building outline (no canvas needed, so tests can use it too).
   const xs: number[] = [];
   for (let k = 0; k < s.count; k++) {
-    if (s.meta[k] < 4) continue; // sheds and garages do not block
+    if (s.meta[k] < SOLID) continue;
     const o = s.off[k];
     const n = s.off[k + 1] - o;
     const y0 = Math.max(0, Math.floor(s.box[k * 4 + 1] * OCC));
@@ -112,7 +115,7 @@ export function insideBuilding(x: number, y: number): boolean {
   const list = s.tiles.get(Math.floor(y / T) * 1000 + Math.floor(x / T));
   if (!list) return false;
   for (const k of list) {
-    if (s.meta[k] < 4) continue;
+    if (s.meta[k] < SOLID) continue;
     if (x < s.box[k * 4] || x > s.box[k * 4 + 2] || y < s.box[k * 4 + 1] || y > s.box[k * 4 + 3]) continue;
     const o = s.off[k], n = s.off[k + 1] - o;
     let inside = false;
@@ -129,6 +132,17 @@ export function insideBuilding(x: number, y: number): boolean {
 let solidProps: (x: number, y: number) => boolean = () => false;
 export const setSolidProps = (f: (x: number, y: number) => boolean) => void (solidProps = f);
 const fine = new Map<number, Uint8Array>();
+/** Share of a map cell covered by buildings, from the 10 m grid (no fine detail needed). */
+export function cellCover(cx: number, cy: number): number {
+  if (cx < 0 || cy < 0 || cx >= GW || cy >= GH) return 0;
+  let t = 0;
+  for (let j = 0; j < OCC; j++)
+    for (let i = 0; i < OCC; i++) {
+      const v = occ[(cy * OCC + j) * GW * OCC + cx * OCC + i];
+      t += v === 1 ? 1 : v === 2 ? 0.5 : 0;
+    }
+  return t / (OCC * OCC);
+}
 export const blocked = (x: number, y: number) => {
   const X = Math.floor(x * OCC), Y = Math.floor(y * OCC);
   if (X < 0 || Y < 0 || X >= GW * OCC || Y >= GH * OCC) return false;
@@ -137,33 +151,36 @@ export const blocked = (x: number, y: number) => {
   if (v !== 2) return v === 1;
   let f = fine.get(i);
   if (!f) {
-    // Only the outlines that touch this square, then 64 point tests against them.
+    // Only the outlines that touch this square. Each small row is cut by three lines (top,
+    // middle, bottom); a small square is wall if any line runs inside an outline across it.
+    // So cracks narrower than about half a metre between two buildings are closed.
     f = new Uint8Array(SUB * SUB);
     const sh = det.buildings;
     const x0 = X / OCC, y0 = Y / OCC, x1 = (X + 1) / OCC, y1 = (Y + 1) / OCC;
     const list = sh.tiles.get(Math.floor(y0 / TILE) * 1000 + Math.floor(x0 / TILE)) ?? [];
     const near: number[] = [];
-    for (const k of list) if (sh.meta[k] >= 4 && sh.box[k * 4] <= x1 && sh.box[k * 4 + 2] >= x0 && sh.box[k * 4 + 1] <= y1 && sh.box[k * 4 + 3] >= y0) near.push(k);
-    // A small square is wall if its centre or any corner is inside an outline: cracks
-    // narrower than half a metre between two buildings are closed, not walked through.
-    const PTS = [0.5, 0.5, 0.02, 0.02, 0.98, 0.02, 0.02, 0.98, 0.98, 0.98];
-    for (let b = 0; b < SUB; b++)
-      for (let a = 0; a < SUB; a++)
-        for (let q = 0; q < PTS.length && !f[b * SUB + a]; q += 2) {
-        const px = (X + (a + PTS[q]) / SUB) / OCC, py = (Y + (b + PTS[q + 1]) / SUB) / OCC;
-        for (const k of near) {
-          const o = sh.off[k], n = sh.off[k + 1] - o;
-          let inside = false;
-          for (let j = 0, q = n - 1; j < n; q = j++) {
-            const xi = sh.xy[(o + q) * 2], yi = sh.xy[(o + q) * 2 + 1], xj = sh.xy[(o + j) * 2], yj = sh.xy[(o + j) * 2 + 1];
-            if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) inside = !inside;
-          }
-          if (inside) {
-            f[b * SUB + a] = 1;
-            break;
+    for (const k of list) if (sh.meta[k] >= SOLID && sh.box[k * 4] <= x1 && sh.box[k * 4 + 2] >= x0 && sh.box[k * 4 + 1] <= y1 && sh.box[k * 4 + 3] >= y0) near.push(k);
+    if (near.length) {
+      const xs: number[] = [];
+      const span = SUB / (x1 - x0); // small squares per map cell unit
+      for (let b = 0; b < SUB; b++)
+        for (const fy of [0.02, 0.5, 0.98]) {
+          const py = (Y + (b + fy) / SUB) / OCC;
+          for (const k of near) {
+            const o = sh.off[k], n = sh.off[k + 1] - o;
+            xs.length = 0;
+            for (let j = 0, q = n - 1; j < n; q = j++) {
+              const xi = sh.xy[(o + q) * 2], yi = sh.xy[(o + q) * 2 + 1], xj = sh.xy[(o + j) * 2], yj = sh.xy[(o + j) * 2 + 1];
+              if (yi > py !== yj > py) xs.push(((xj - xi) * (py - yi)) / (yj - yi) + xi);
+            }
+            xs.sort((p, q) => p - q);
+            for (let m = 0; m + 1 < xs.length; m += 2) {
+              const a0 = Math.max(0, Math.floor((xs[m] - x0) * span)), a1 = Math.min(SUB - 1, Math.floor((xs[m + 1] - x0) * span));
+              for (let a = a0; a <= a1; a++) f[b * SUB + a] = 1;
+            }
           }
         }
-      }
+    }
     fine.set(i, f);
   }
   const a = Math.min(SUB - 1, Math.floor((x * OCC - X) * SUB)), b = Math.min(SUB - 1, Math.floor((y * OCC - Y) * SUB));
@@ -1376,7 +1393,15 @@ export class Session {
     return `Routing people to the ${k.label}. You will see the result next pass.`;
   }
   /** Top spots where the dead and the living meet right now (what you see from orbit). */
+  private hotCache: { tick: number; n: number; list: { x: number; y: number; dead: number; living: number; name: string }[] } | null = null;
   hotSpots(n = 5): { x: number; y: number; dead: number; living: number; name: string }[] {
+    // The city changes once a game minute: work it out once a minute.
+    if (this.hotCache && this.hotCache.tick === this.tick && this.hotCache.n === n) return this.hotCache.list;
+    const list = this.findHotSpots(n);
+    this.hotCache = { tick: this.tick, n, list };
+    return list;
+  }
+  private findHotSpots(n: number): { x: number; y: number; dead: number; living: number; name: string }[] {
     const w = this.world;
     const out: { x: number; y: number; dead: number; living: number; name: string }[] = [];
     const score = new Float32Array(w.healthy.length);
@@ -1396,12 +1421,17 @@ export class Session {
           living += w.healthy[j];
           score[j] = 0;
         }
-      let name = '', nd = 1e9;
+      let name = '', nd = 1e9, px = 0, py = 0;
       for (const p of places) {
         const d = Math.hypot(p.x - x, p.y - y);
-        if (d < nd) (nd = d), (name = p.name || p.kind);
+        if (d < nd) (nd = d), (name = p.name || p.kind), (px = p.x), (py = p.y);
       }
-      out.push({ x, y, dead, living, name: `near ${name.replace(/ \(2009\)$/, '')}` });
+      name = name.replace(/ \(2009\)$/, '');
+      // Several near the same place: say which side of it (north is up on the map).
+      const dir = nd < 2 ? 'at' : Math.abs(x - px) > Math.abs(y - py) ? (x > px ? 'east of' : 'west of') : y > py ? 'south of' : 'north of';
+      let label = `${dir} ${name}`;
+      if (out.some((o) => o.name === label)) label += ` (${Math.round(nd * 0.08 * 10) / 10} km)`;
+      out.push({ x, y, dead, living, name: label });
     }
     return out;
   }

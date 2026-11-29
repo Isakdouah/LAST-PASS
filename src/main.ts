@@ -562,7 +562,7 @@ function endText() {
 let lastFrame = performance.now();
 let lastLights = -1;
 let lastOverlay = 0;
-let fpsAcc = 0, fpsN = 0, fps = 0, cpuAvg = 0, slowSecs = 0;
+let fpsAcc = 0, fpsN = 0, fps = 0, cpuAvg = 0, slowSecs = 0, cpuMax = 0, cpuSum = 0, cpuN = 0;
 const tmp = new THREE.Vector3();
 const tPose = newPose();
 const cityLL = new Float32Array(cityLights.length * 2);
@@ -749,7 +749,11 @@ function frame(now: number) {
   }
   hud.endLabels();
   if (cardId && now - cardShown > 500) renderCard();
-  cpuAvg = cpuAvg * 0.95 + (performance.now() - cpu0) * 0.05;
+  const cpuNow = performance.now() - cpu0;
+  cpuAvg = cpuAvg * 0.95 + cpuNow * 0.05;
+  cpuMax = Math.max(cpuMax, cpuNow);
+  cpuSum += cpuNow;
+  cpuN++;
   requestAnimationFrame(frame);
 }
 
@@ -1111,6 +1115,13 @@ setTimeout(() => roadNet(), 800);
   blips: () => blips,
   /** Average time per frame spent in our own code (ms), without the graphics card. */
   cpu: () => cpuAvg,
+  tileMs: () => city.tileMs,
+  /** Test bot: frame computer time since the last call (mean, worst), then start again. */
+  cpuWindow: () => {
+    const r = { mean: cpuN ? cpuSum / cpuN : 0, max: cpuMax, frames: cpuN };
+    cpuMax = cpuSum = cpuN = 0;
+    return r;
+  },
   /** Test bot: what the graphics card was asked to draw last frame. */
   gpu: () => ({ calls: px.renderer.info.render.calls, tris: px.renderer.info.render.triangles, geos: px.renderer.info.memory.geometries, tex: px.renderer.info.memory.textures }),
   jump: (seconds: number) => {

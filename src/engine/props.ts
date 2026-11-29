@@ -3,7 +3,7 @@
 // Nothing here comes from a survey of real trees: the places are chosen by rule (ISAK's
 // call, 22 Nov 2026): boulevard trees along house streets, groves in parks and woods,
 // trees on the river banks, a few in yards. 16 October: fall colours, some bare.
-import { det, blocked, roadNet, wet, CELL_X, CELL_Y } from '../game/session';
+import { det, blocked, cellCover, roadNet, wet, CELL_X, CELL_Y } from '../game/session';
 import { query, Shapes, TILE } from '../map/detail';
 import { nearAsphalt, nearestRoad } from '../sim/roadnet';
 
@@ -63,11 +63,7 @@ const coverCache = new Map<number, number>();
 export function cover(cx: number, cy: number): number {
   const key = cy * 10000 + cx;
   let v = coverCache.get(key);
-  if (v === undefined) {
-    let n = 0;
-    for (let j = 0; j < 8; j++) for (let i = 0; i < 8; i++) if (blocked(cx + (i + 0.5) / 8, cy + (j + 0.5) / 8)) n++;
-    coverCache.set(key, (v = n / 64));
-  }
+  if (v === undefined) coverCache.set(key, (v = cellCover(cx, cy)));
   return v;
 }
 /** Downtown and big lots: paved, no lawns, no boulevard trees. */

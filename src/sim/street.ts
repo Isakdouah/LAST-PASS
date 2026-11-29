@@ -167,6 +167,8 @@ export interface Agent {
   rest: number;
   /** Fight (> 0) or flight (< 0): seconds left before they think again. */
   mind: number;
+  /** Easing out of someone's footsteps: sign = which side, size = seconds left. */
+  ease: number;
   /** Crew of a responder vehicle (its id), or -1. One drawn crew member is one real person. */
   unit: number;
 }
@@ -370,6 +372,7 @@ export function newAgent(x: number, y: number, kind: Kind, ammo = 0, role = Role
     aim: null,
     rest: 0,
     mind: 0,
+    ease: 0,
     unit: -1,
   };
 }
@@ -610,8 +613,8 @@ export function stepStreet(s: Street, world: World, seed: number, dt = 0.25, blo
   const sqM = nav.res * M; // metres per square
   s.navT -= dt;
   if (s.navT <= 0 || !s.fLive || !s.fDead) {
-    s.navT += 1 / 6;
-    if (s.navT <= 0) s.navT = 1 / 6;
+    s.navT += 1 / 4; // one of the three maps every quarter second (each is a big search)
+    if (s.navT <= 0) s.navT = 1 / 4;
     const which = !s.fLive ? 0 : !s.fDead ? 1 : ((s.navK = ((s.navK ?? 0) + 1) % 3));
     if (which === 0) s.fLive = field(nav, s.agents.filter((a) => a.kind === Kind.Living && !a.gone && a.car !== 1 && a.turn < 0 && !a.spared), (HUNT * M * 1.4) / sqM, undefined, s.fLive);
     else if (which === 1) s.fDead = field(nav, s.agents.filter((a) => a.kind === Kind.Dead && !a.gone && a.down <= 0), (SEE * M * 1.4) / sqM, undefined, s.fDead);
@@ -637,7 +640,16 @@ export function stepStreet(s: Street, world: World, seed: number, dt = 0.25, blo
     const v = at(nav, f, a.x, a.y);
     return v === UNREACHED ? Infinity : (v / 5) * sqM;
   };
-  const way = (f: Uint16Array | undefined, a: { x: number; y: number }, down = true) => (f ? follow(nav, f, a.x, a.y, down) : null);
+  /** The way along a map, with each person keeping a little to their own side of it, so a
+   *  crowd fills the street instead of walking in single file. */
+  const way = (f: Uint16Array | undefined, a: { x: number; y: number; uid?: number }, down = true): [number, number] | null => {
+    const d = f ? follow(nav, f, a.x, a.y, down) : null;
+    if (!d) return null;
+    const lane = ((((a.uid ?? 0) * 2654435761) >>> 0) / 4294967296 - 0.5) * 0.7;
+    const x = d[0] - d[1] * lane, y = d[1] + d[0] * lane;
+    const l = Math.hypot(x, y) || 1;
+    return [x / l, y / l];
+  };
   const seen = (a: { x: number; y: number }, b: { x: number; y: number }) => sees(nav, a.x, a.y, b.x, b.y);
   /** Let go of p: every one of the dead holding them. */
   const release = (p: Agent) => {
@@ -1476,6 +1488,48 @@ export function stepStreet(s: Street, world: World, seed: number, dt = 0.25, blo
       a.vx = a.vy = 0;
       continue;
     }
+    // Nobody walks in someone's footsteps: with a person right ahead going the same way,
+    // ease out to the side (crowds spread across the street instead of single file).
+    if (a.car !== 1 && a.lunge <= 0 && walker(a)) {
+      const l = Math.hypot(tx, ty) || 1;
+      const hx = tx / l, hy = ty / l;
+      const X = Math.floor(a.x * CM), Y = Math.floor(a.y * CM);
+      let ahead = 0, left = 0, right = 0;
+      for (let dy = -1; dy <= 1; dy++)
+        for (let dx = -1; dx <= 1; dx++)
+          for (const o of bodyGrid.get((Y + dy) * G + X + dx) ?? []) {
+            if (o === a) continue;
+            const rx = (o.x - a.x) * M, ry = (o.y - a.y) * M;
+            const along = rx * hx + ry * hy, lat = -rx * hy + ry * hx;
+            if (along > 0.2 && along < 2.4 && Math.abs(lat) < 0.6 && (o.vx || o.vy) && o.vx * hx + o.vy * hy > 0)
+              ahead = ahead || (lat > 0.05 ? -1 : lat < -0.05 ? 1 : (a.uid & 1) * 2 - 1);
+            else if (along > -0.6 && along < 1.8 && Math.abs(lat) < 1.4) {
+              if (lat > 0) right++;
+              else left++;
+            }
+          }
+      // Pick the side with room (keep last side if it still has room); none: stay in line.
+      let side = 0;
+      if (ahead) {
+        const room = (sd: number) => (sd > 0 ? right : left) === 0;
+        const pref = a.ease ? Math.sign(a.ease) : ahead;
+        side = room(pref) ? pref : room(-pref) ? -pref : 0;
+      }
+      // Keep to the chosen side a moment (no zigzag from one step to the next).
+      if (side) a.ease = side * 1.2;
+      else if (a.ease) {
+        side = Math.sign(a.ease);
+        a.ease = a.ease > 0 ? Math.max(0, a.ease - dt) : Math.min(0, a.ease + dt);
+      }
+      if (side) {
+        // Only into open ground: a wall or water on that side means stay in line.
+        const c = Math.cos(0.3 * side), sn = Math.sin(0.3 * side);
+        const ex = hx * c - hy * sn, ey = hx * sn + hy * c;
+        const px = a.x + (-hy * side) * (0.8 / M) + ex * (0.8 / M), py = a.y + (hx * side) * (0.8 / M) + ey * (0.8 / M);
+        if (isLand(world, px, py) && !blocked(px, py) && !wet(px, py)) [tx, ty] = [ex, ey];
+        else a.ease = 0;
+      }
+    }
     // Bodies have weight: a person turns at most about a full turn a second, and slows
     // to turn right round. No snapping back and forth from one step to the next.
     let want = Math.atan2(ty, tx);
@@ -1528,10 +1582,12 @@ export function stepStreet(s: Street, world: World, seed: number, dt = 0.25, blo
     } else {
       // Stopped by a wall or a crowd: stand still (no shaking on the spot). Someone just
       // walking along turns away; anyone going somewhere finds the way round next step.
-      a.vx = a.vy = 0;
+      // (A walker turning away keeps the old heading as a trace, so the turn is gradual.)
+      if (wander) (a.vx = vx * 1e-4), (a.vy = vy * 1e-4);
+      else a.vx = a.vy = 0;
       if (crowd) a.bump = Math.max(0, a.bump - dt);
       else a.bump += dt;
-      if (wander) a.face += (r() < 0.5 ? 1 : -1) * (1.2 + r() * 1.2);
+      if (wander && (!crowd || a.bump <= 0)) a.face += (r() < 0.5 ? 1 : -1) * (crowd ? 0.5 + r() * 0.5 : 1.2 + r() * 1.2);
     }
   }
 
