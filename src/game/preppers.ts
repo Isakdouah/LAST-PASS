@@ -39,6 +39,8 @@ export interface PrepNet {
   path: { x: number; y: number }[];
   at: number;
   downed: number;
+  /** A holdout you asked them to help (and they agreed), or undefined. */
+  target?: number;
   /** When they act (news 0..1) and how long they sit tight once together (minutes). */
   nerve: number;
   sit: number;
@@ -97,8 +99,11 @@ const straight: Route = (a, b) => {
 };
 
 function rng(seed: number) {
-  let s = seed >>> 0 || 1;
-  return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
+  // Mixed first: nearby seeds (one a minute) must not give nearby first numbers.
+  let s = Math.imul((seed ^ 0x9e3779b9) >>> 0, 2654435761) >>> 0 || 1;
+  const r = () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
+  r();
+  return r;
 }
 
 /** Map cells from lat/lon (the game map: 45.06 N to 44.87 N, 93.36 W to 93.00 W). */
@@ -271,7 +276,9 @@ export function stepPreppers(P: Preppers, w: World, H: Holdouts, t: number, dark
       if (p.people >= 1 && gathered) {
         // 4. Go: out of the city, or to the holdout they planned to help.
         let goal = { x: 0, y: 0, name: '', hold: -1 }, best = Infinity;
-        if (p.plan === 'hold') {
+        const asked = p.target !== undefined ? H.list[p.target] : undefined;
+        if (asked && asked.state !== 'fallen') goal = { x: asked.x, y: asked.y, name: asked.name, hold: asked.id };
+        else if (p.plan === 'hold') {
           for (const h of H.list) {
             if (h.state === 'fallen') continue;
             const d = Math.hypot(h.x - p.x, h.y - p.y);

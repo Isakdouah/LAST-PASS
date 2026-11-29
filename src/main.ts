@@ -6,6 +6,7 @@ import { worldNames, BIG, type Placed } from './engine/placeLabels';
 import './ui/hud.css';
 import * as THREE from 'three';
 import { Sound } from './audio';
+import { factions } from './game/runners';
 import { fmt, inWindow, localTime, MPLS, realSeconds, subPoint, untilWindow, passIndex, passCentre, WINDOW } from './game/clock';
 import { tuned } from './game/radio';
 import { Box, GH, GW, Mode, places, Session, CELL_X, AIR, roadNet, insideBuilding, wet, det } from './game/session';
@@ -545,6 +546,8 @@ function endText() {
     const L = game.preps.list;
     const n = (ph: string) => L.filter((q) => q.phase === ph).length;
     const start = L.reduce((x, q) => x + q.start, 0), lived = L.reduce((x, q) => x + (q.phase === 'lost' || (q.phase === 'joined' && game.holds.list[q.goal.hold]?.state === 'fallen') ? 0 : q.people + q.coming.reduce((y, c) => y + c.people, 0)), 0);
+    const F = factions(game.runners, game.holds);
+    if (F.length) h += `<div>Survivors who found each other: ${F.slice(0, 4).map((f) => `<span class="mark">${esc(f.name)}</span> (${f.members.length} places, ${Math.round(f.people).toLocaleString('en-US')} people)`).join(', ')}. Runners carried for them through the night.</div>`;
     h += `<div>Preppers: ${n('out')} of ${L.length} networks got out of the city, ${n('joined')} went into holdouts with their guns, ${n('lost')} went quiet. ${Math.round(lived)} of ${start} people made it through the night.</div>`;
   }
   if (held.length) h += `<div class="small">${held.slice(0, 5).map((q) => `${esc(q.name)}: ${Math.round(q.people)}`).join(' · ')}</div>`;
@@ -944,6 +947,12 @@ function drawLabels() {
       const tag = q.phase === 'lost' ? '✕' : '◇';
       hud.label(p.x, p.y, `${tag} ${q.name.split(' ').slice(0, 2).join(' ')} · ${q.phase === 'moving' ? 'on the road' : q.phase === 'lost' ? 'no answer' : Math.round(q.people) + ' at the house'}`, 'contact');
     }
+    // Runners between holdouts (the terminally ill the dead pass by).
+    for (const q of game.runners.list) {
+      if (q.phase !== 'running') continue;
+      const p = at(q.x, q.y, 3);
+      if (p && p.x > 0 && p.x < W && p.y > 0 && p.y < H) hud.label(p.x, p.y, `○ runner → ${game.holds.list[q.to].name.split(' (')[0].slice(0, 22)}`, 'contact');
+    }
     // Help on the way.
     for (const c of game.radio.convoys) {
       const p = at(c.x, c.y, 6);
@@ -1081,6 +1090,12 @@ callsEl.addEventListener('pointerdown', (e) => {
     }
     callsKey = '';
   }
+  if (act === 'patchprep') {
+    handAct.talk = 3;
+    const msg = game.doPatchPreppers(Number(el.dataset.id), Number(el.dataset.to));
+    if (msg) hud.say('', msg, 5);
+    callsKey = '';
+  }
   if (act === 'dark') {
     handAct.talk = 3;
     const msg = game.doLightsOut(Number(el.dataset.id));
@@ -1131,7 +1146,14 @@ function updateCalls(now: number) {
     const c = (f: (q: (typeof L)[number]) => boolean) => L.filter(f).length;
     const parts = [`${L.length} networks`, `${c((q) => q.phase === 'linking' || q.phase === 'together')} linked up`, `${c((q) => q.phase === 'moving')} on the road`, `${c((q) => q.phase === 'out')} out`, `${c((q) => q.phase === 'joined')} in holdouts`];
     if (c((q) => q.phase === 'lost')) parts.push(`${c((q) => q.phase === 'lost')} quiet`);
-    h += `<div class="cs">Preppers on the ham bands</div><div class="cr"><span class="cd">${parts.join(' · ')}</span> <span class="btn" data-act="preps" title="Watch the next prepper network (free: you only listen)">Watch preppers</span></div>`;
+    h += `<div class="cs">Preppers on the ham bands</div><div class="cr"><span class="cd">${parts.join(' · ')}</span> <span class="btn" data-act="preps" title="Watch the next prepper network (free: you only listen)">Watch preppers</span>`;
+    // CONNECT: ask the one you are watching to help the nearest holdout you have seen.
+    const q = prepPick >= 0 ? L.filter((x) => x.phase !== 'out' && x.phase !== 'joined' && x.phase !== 'lost')[prepPick] : undefined;
+    if (q && q.target === undefined && q.goal.hold < 0) {
+      const hs = game.holds.list.filter((o) => o.seen && o.state !== 'fallen' && o.people >= 1).sort((a, b) => Math.hypot(a.x - q.x, a.y - q.y) - Math.hypot(b.x - q.x, b.y - q.y));
+      if (hs.length) h += ` <span class="btn" data-act="patchprep" data-id="${q.id}" data-to="${hs[0].id}" title="Ask ${esc(q.name)} to go and help ${esc(hs[0].name)} (1 air time). Their call.">Ask them to help ${esc(hs[0].name.split(' (')[0].slice(0, 24))}</span>`;
+    }
+    h += `</div>`;
   }
   h += `<div class="cs">Hot spots (seen from orbit)</div>`;
   for (const p of game.hotSpots(5)) h += `<div class="cr"><span class="cn" data-act="look" data-x="${p.x}" data-y="${p.y}">! ${esc(p.name)}</span> <span class="cd"><span class="dead">${Math.round(p.dead).toLocaleString('en-US')} dead</span> · ${Math.round(p.living).toLocaleString('en-US')} living</span></div>`;

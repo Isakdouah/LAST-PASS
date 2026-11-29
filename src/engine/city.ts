@@ -1058,7 +1058,7 @@ export class CityLayer {
     this.updateNearGround(look, d, dots);
     this.streetAlpha = s.streetAlpha;
     this.updateStreet(s.street, time, look, d);
-    this.updateCanopy(s);
+    if (this.frameNo % 3 === 0) this.updateCanopy(s); // a third of frames is plenty for a fade
     this.updateHeroes(s, d, time);
     this.updateUnits(s, d, time);
     this.updateRoute(s, d, time);
@@ -1727,7 +1727,7 @@ export class CityLayer {
         const target = near ? 0.85 : 0;
         if (target > 0 || tr.fade > 0) t.trees.faded = true;
         if (Math.abs(target - tr.fade) < 0.01) continue;
-        tr.fade += (target - tr.fade) * 0.15;
+        tr.fade += (target - tr.fade) * 0.4;
         if (Math.abs(target - tr.fade) < 0.02) tr.fade = target;
         const at = t.trees.meshes[tr.m].geometry.attributes.aFade as THREE.InstancedBufferAttribute;
         at.setX(tr.i, tr.fade);

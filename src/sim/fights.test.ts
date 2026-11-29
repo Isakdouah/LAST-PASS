@@ -248,7 +248,7 @@ describe('fights (street level)', () => {
     expect(kinds.has(Gun.Rifle) && kinds.has(Gun.Shotgun)).toBe(true);
   });
 
-  it('the dead pass over people with a fever (SPARED) and go for the healthy one beside them', () => {
+  it('the dead pass over the terminally ill (SPARED) and go for the healthy one beside them', () => {
     let sparedHurt = 0, otherHurt = 0;
     for (let k = 0; k < 20; k++) {
       const w = createWorld(10, 10);

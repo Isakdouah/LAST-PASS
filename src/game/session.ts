@@ -6,6 +6,7 @@ import mapFile from '../data/minneapolis.json';
 import detailFile from '../data/detail.json';
 import { outside } from '../sim/street';
 import { inWindow, localTime, nightOver, passIndex, PASSES, rateAt, realSeconds, untilWindow, fmt } from './clock';
+import { createRunners, Runners, runnersAlive, stepRunners } from './runners';
 import { createPreppers, Preppers, prepAlive, stepPreppers } from './preppers';
 import { adviseLightsOut, createHoldouts, Holdout, Holdouts, insideDead, sheltered, stepHoldouts, KINDS, pressure as holdPressure } from './holdouts';
 import { createRadio, Group, nextLine, patch, Radio, stepRadio, tuned, warn, DIAL } from './radio';
@@ -486,6 +487,8 @@ export class Session {
   holds!: Holdouts;
   /** Prepper networks (8-12): they link up, hold a house, then leave or go to help a holdout. */
   preps!: Preppers;
+  /** Terminally ill runners between holdouts, and which holdouts know of each other. */
+  runners!: Runners;
   private exitCells: { x: number; y: number; name: string }[] | undefined;
   /** Air time: how many things you can say on the radio this pass (link and power budget). */
   air = AIR;
@@ -561,6 +564,7 @@ export class Session {
     this.holds = createHoldouts(places, this.world);
     for (const h of this.holds.list) placeHoldout(h);
     this.preps = createPreppers(this.world, 20091016);
+    this.runners = createRunners();
     this.air = AIR;
     this.airPass = -1;
     this.holdLog = [];
@@ -776,6 +780,7 @@ export class Session {
       for (const h of ev.fell) this.holdLog.push({ t: this.t, id: h.id, text: `${localTime(this.t)} ${h.name} fell.` });
     }
     stepPreppers(this.preps, w, this.holds, this.t, this.env().dark, this.env().news, this.tick * 4099 + 5, (this.exitCells ??= prepExits()), (a, b) => streetPath(a, b), (who, text) => this.prepRadio(who, text));
+    stepRunners(this.runners, this.holds, w, this.t, this.tick * 6151 + 1, this.preps, (text) => this.holdRadio(text));
     const statusBefore = this.radio.groups.map((g) => g.status);
     // Help that was sent drives along the streets, not through the river.
     for (const c of this.radio.convoys) if (!c.path) (c.path = streetPath({ x: c.x, y: c.y }, { x: c.to.x, y: c.to.y })), (c.at = 0);
@@ -1369,8 +1374,10 @@ export class Session {
       // smoothly between them (streetAlpha). Stepping every frame cost too much.
       this.streetAcc += gameDt;
       let n = 0;
-      while (this.streetAcc >= STREET_DT && n < 3) {
-        const dt = n === 2 ? Math.min(0.3, this.streetAcc) : STREET_DT;
+      // At most one step a frame: when behind, one longer step (up to 0.2 s) instead of
+      // two or three in the same frame (those made the worst stutters).
+      while (this.streetAcc >= STREET_DT && n < 1) {
+        const dt = this.streetAcc >= 2 * STREET_DT ? Math.min(0.2, this.streetAcc) : STREET_DT;
         this.streetAcc -= dt;
         n++;
         const t0 = performance.now();
@@ -1461,6 +1468,29 @@ export class Session {
     if (this.t - this.prepSaid < 90) return;
     this.prepSaid = this.t;
     this.say(`Ham radio · ${who}`, text, 6);
+  }
+  /** CONNECT: ask a prepper network to go and help a holdout you have seen instead of
+   *  leaving. Their call: the ones who planned to leave mostly say no. */
+  doPatchPreppers(prepId: number, holdId: number): string {
+    const p = this.preps.list[prepId], h = this.holds.list[holdId];
+    if (!p || !h) return '';
+    if (!this.radioUp()) return 'No line of sight. The radio only reaches Minneapolis during a pass.';
+    if (h.state === 'fallen') return `${h.name} has fallen.`;
+    if (p.phase === 'out' || p.phase === 'joined' || p.phase === 'lost') return `${p.name} is not on the air any more.`;
+    if (!this.spendAir()) return '';
+    this.say('You, on the ham bands', `${p.name}, this is the station. ${h.name} is holding with ${Math.round(h.people)} people and needs guns. Can you get to them?`, 6);
+    const yes = Math.random() < (p.plan === 'hold' ? 0.9 : 0.45);
+    if (!yes) {
+      this.say(p.name, `"Negative. We've got kids with us. We stick to the plan."`, 6);
+      return `${p.name} said no. Their call.`;
+    }
+    p.plan = 'hold';
+    p.goal = { x: h.x, y: h.y, name: h.name, hold: h.id };
+    if (p.phase === 'moving') (p.path = streetPath({ x: p.x, y: p.y }, p.goal)), (p.at = 0);
+    else p.target = h.id;
+    p.log.push({ t: this.t, text: `You asked them to help ${h.name}. They said yes.` });
+    this.say(p.name, `"Copy. We'll go to ${h.name}."`, 6);
+    return `${p.name} will go to ${h.name}. You will see next pass if they made it.`;
   }
   /** Spend one unit of air time; says why not if there is none left. */
   spendAir(): boolean {
@@ -1625,8 +1655,17 @@ export class Session {
     }
   }
 
+  /** Worked out once per city step and street step (the HUD asks every frame). */
+  private totalsKey = '';
+  private totalsVal = { alive: 0, dead: 0, fallen: 0, escaped: 0 };
   totals() {
-    let alive = count(this.world.healthy) + crewTotal(this.resp) + sheltered(this.holds) + prepAlive(this.preps);
+    const key = `${this.tick}|${this.street ? this.street.stepNo : -1}|${this.street ? this.street.agents.length : 0}`;
+    if (key === this.totalsKey) return this.totalsVal;
+    this.totalsKey = key;
+    return (this.totalsVal = this.countTotals());
+  }
+  private countTotals() {
+    let alive = count(this.world.healthy) + crewTotal(this.resp) + sheltered(this.holds) + prepAlive(this.preps) + runnersAlive(this.runners);
     let dead = count(this.world.infected) + insideDead(this.holds);
     const s = this.street;
     if (s) {

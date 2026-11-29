@@ -323,10 +323,10 @@ const RISE = 1.2; // seconds getting up after turning
 const FRESH = 120; // seconds a new one stays extra fast
 /** How many of the dead holding someone kills them (trained people last longer). */
 export const PILE = { civ: 2, trained: 3 };
-/** Who the dead pass by. Our rule, easy to swap or switch off (share 0): people burning with
- *  a high fever. October 2009 is the height of the H1N1 flu, so about 1 in 100 people out on
- *  the street is sick enough (a guess). They still fear the dead; the dead just ignore them. */
-export const SPARED = { share: 0.01, why: 'fever' };
+/** Who the dead pass by (easy to switch off: share 0): the terminally ill, people dying of
+ *  cancer, heart or kidney failure who can still walk (ISAK's call, 29 Nov 2026). About 1 in
+ *  100 out on the street is a guess. They still fear the dead; the dead just ignore them. */
+export const SPARED = { share: 0.01, why: 'terminal illness' };
 
 export function emptyStats(): StreetStats {
   return { shots: 0, hits: 0, heads: 0, stray: 0, fights: 0, melee: 0, bites: 0, getUps: 0, grabs: 0, eaten: 0, freed: 0, rescues: 0, turned: 0, crawlers: 0, drove: 0, crashes: 0, abandoned: 0, cameOut: 0, caughtInside: 0, blind: 0 };

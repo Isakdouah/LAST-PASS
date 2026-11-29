@@ -57,5 +57,9 @@ const wait = (p, ms) => p.waitForTimeout(ms);
     out.push(row);
   }
   if (process.argv[3]) fs.writeFileSync(process.argv[3], JSON.stringify(out, null, 1));
+  // Goal (fixed): our code's time per frame, at a true 60 fps, averages under 12 ms and its
+  // slowest 5% stay under 20 ms at every height (the rest of the 16.7 ms is the GPU's).
+  const ok = out.every((r) => r.steady && r.steady.mean < 12 && r.steady.p95 < 20);
+  console.log(out.map((r) => `${r.d} km: mean ${r.steady && r.steady.mean} ms, p95 ${r.steady && r.steady.p95} ms`).join(' | '), ok ? 'PASS' : 'NOT YET');
   await b.close();
 })();
