@@ -1580,6 +1580,27 @@ export class CityLayer {
         const lit = Math.max(0, 1 - (sm.alt - 4) / (12 + 22 * sm.heat)) * sm.heat;
         add(p.x, sm.alt, p.z, -(6 + sm.age * 0.9 + 6 * sm.heat), shade * 1.1 + lit * 0.5, shade * 1.02 + lit * 0.17, shade * 0.95 + lit * 0.03, 0.55 * fade * this.alpha);
       }
+      // Gunfire inside a holdout: flashes in the windows of the floor being fought for.
+      for (const h of s.holds.list) {
+        const f = h.fight ?? 0;
+        if (f < 0.2 || h.state === 'fallen' || (h.bid ?? -1) < 0) continue;
+        if (Math.hypot(h.x - look.x, h.y - look.y) > Math.max(6, d * 10)) continue;
+        const sh = det.buildings, k = h.bid!;
+        const x0 = sh.box[k * 4], y0 = sh.box[k * 4 + 1], x1 = sh.box[k * 4 + 2], y1 = sh.box[k * 4 + 3];
+        const fh = sh.meta[k] < 9 ? 2.9 : 3.2;
+        const fl = Math.min(h.lostFloors ?? 0, Math.max(0, Math.floor(sh.meta[k] / fh) - 1));
+        const shots = Math.round(f * 5);
+        for (let j = 0; j < shots; j++) {
+          if (Math.random() > 0.5) continue;
+          // A point on the outline of the building, at that floor.
+          const u = Math.random(), side = Math.floor(Math.random() * 4);
+          const cx = side === 0 ? x0 + (x1 - x0) * u : side === 1 ? x1 : side === 2 ? x0 + (x1 - x0) * u : x0;
+          const cy = side === 0 ? y0 : side === 1 ? y0 + (y1 - y0) * u : side === 2 ? y1 : y0 + (y1 - y0) * u;
+          cellToLocal(cx, cy, p);
+          add(p.x, fl * fh + 1.6, p.z, 2.2, 1.0, 0.92, 0.6, 1.0);
+          add(p.x, fl * fh + 1.6, p.z, 5, 1.0, 0.8, 0.4, 0.3);
+        }
+      }
       // SOS from a holdout roof: a flashlight, dot dot dot, dash dash dash, dot dot dot.
       const SOS = '10101000111011101110001010100000000';
       const on = SOS[Math.floor(time / 0.22) % SOS.length] === '1';

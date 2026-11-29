@@ -18,18 +18,20 @@ const FPS = 15;
   await p.waitForTimeout(2500);
   await p.evaluate(() => lastPass.start('play'));
   await p.waitForTimeout(3000);
-  await p.evaluate((t) => { lastPass.jump(t); lastPass.game.wasWindow = true; }, 1200 + 3 * 5520 - 200);
+  await p.evaluate((t) => { lastPass.jump(t); lastPass.game.wasWindow = true; }, 1200 + 2 * 5520 - 200);
   const f = await p.evaluate(() => lastPass.fire(0, true));
   const hold = await p.evaluate((staged) => {
     const L = lastPass.game.holds.list;
-    const h = L.filter((q) => q.state !== 'fallen' && q.people > 1 && (q.floors ?? 0) >= 4 && (q.floors ?? 0) <= 9).sort((a, c) => c.people - a.people)[0];
+    const h = L.filter((q) => q.state !== 'fallen' && q.people > 1 && q.kind !== 'hospital' && (q.floors ?? 0) >= 3 && (q.floors ?? 0) <= 9).sort((a, c) => (c.floors - a.floors) || (c.people - a.people))[0];
     if (!h) return null;
-    if (staged) Object.assign(h, { breached: true, lostFloors: 1, fight: 0.95, lightsOutUntil: -1 });
+    if (staged) Object.assign(h, { breached: true, lostFloors: 1, fight: 0.95, lightsOutUntil: -1, lights: 1 });
     const bx = lastPass.bldBox(h.bid);
     return { x: (bx[0] + bx[2]) / 2, y: (bx[1] + bx[3]) / 2, name: h.name };
   }, !!process.env.STAGED);
   console.log('fire', JSON.stringify(f), 'hold', JSON.stringify(hold));
-  await p.clock.install();
+  // Close the 'since your last pass' report (it would cover the picture).
+  await p.waitForTimeout(500);
+  await p.evaluate(() => document.getElementById('report')?.classList.remove('open'));
   let n = 0;
   const shoot = async (frames) => {
     for (let k = 0; k < frames; k++) {
@@ -39,14 +41,19 @@ const FPS = 15;
   };
   const scenes = [];
   if (f) scenes.push([f.x, f.y, 0.4]);
-  if (hold) scenes.push([hold.x, hold.y, 0.5]);
+  if (hold) scenes.push([hold.x, hold.y, 0.3]);
+  // Take over the clock first, then let the pass begin and the pop-ups settle.
+  await p.clock.install();
+  for (let k = 0; k < 30; k++) await p.clock.runFor(100);
+  await p.evaluate(() => document.getElementById('report')?.classList.remove('open'));
   for (const [x, y, d] of scenes) {
     await p.evaluate(([x, y, d]) => lastPass.lookCell(x, y, d), [x, y, d]);
-    // Let the view settle and the tiles load (not recorded).
-    for (let k = 0; k < 40; k++) await p.clock.runFor(250);
-    await p.waitForTimeout(4000);
-    for (let k = 0; k < 20; k++) await p.clock.runFor(250);
-    await shoot(FPS * 4);
+    for (let k = 0; k < 30; k++) await p.clock.runFor(100);
+    await p.waitForTimeout(4000); // tiles build in workers / idle time
+    for (let k = 0; k < 15; k++) await p.clock.runFor(100);
+    await p.evaluate(() => document.getElementById('report')?.classList.remove('open'));
+    await shoot(FPS * 3);
+    console.log('scene done', n);
   }
   await b.close();
   execFileSync('ffmpeg', ['-y', '-loglevel', 'error', '-framerate', String(FPS), '-i', `${tmp}/f%04d.png`, '-vf', 'scale=1280:720:flags=neighbor', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18', outFile]);
