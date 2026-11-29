@@ -28,6 +28,7 @@ const px = new Pixel(canvas);
 const hud = new Hud();
 const sound = new Sound();
 const game = new Session(sound);
+game.autoCap = !location.search.includes("hq"); // fewer street dots on a slow computer (?hq: always the full crowd)
 game.say = (who, text, secs) => hud.say(who, text, secs);
 
 // ---------- scenes ----------
@@ -568,6 +569,7 @@ const tPose = newPose();
 const cityLL = new Float32Array(cityLights.length * 2);
 cityLights.forEach((c, k) => cityLL.set([c.lat, c.lon], k * 2));
 
+let benching = false;
 function frame(now: number) {
   const cpu0 = performance.now();
   const realDt = Math.min(0.1, (now - lastFrame) / 1000);
@@ -754,7 +756,7 @@ function frame(now: number) {
   cpuMax = Math.max(cpuMax, cpuNow);
   cpuSum += cpuNow;
   cpuN++;
-  requestAnimationFrame(frame);
+  if (!benching) requestAnimationFrame(frame);
 }
 
 function darkShare() {
@@ -1121,6 +1123,33 @@ setTimeout(() => roadNet(), 800);
     const r = { mean: cpuN ? cpuSum / cpuN : 0, max: cpuMax, frames: cpuN };
     cpuMax = cpuSum = cpuN = 0;
     return r;
+  },
+  /** Test bot: n frames back to back at exactly 60 a second; our own code's time per frame. */
+  bench: (n: number, draw = false) => {
+    benching = true;
+    // Without the (software) graphics card: our own code plus the scene's matrix updates.
+    const real = px.renderer.render;
+    if (!draw) px.renderer.render = ((scene: THREE.Object3D) => void scene.updateMatrixWorld()) as typeof real;
+    const times: number[] = [];
+    const slow: { ms: number; step: number; nav: number; tiles: number; jobs: number; what: string }[] = [];
+    let now = lastFrame;
+    for (let k = 0; k < n; k++) {
+      now += 1000 / 60;
+      const tm = city.tileMs, tiles0 = tm.ground + tm.tex + tm.bld + tm.cars + tm.bridges + tm.lamps + tm.trees, before = { ...tm } as Record<string, number>;
+      game.lastStepMs = game.lastNavMs = 0;
+      const t0 = performance.now();
+      frame(now);
+      const ms = performance.now() - t0;
+      times.push(ms);
+      const tiles = tm.ground + tm.tex + tm.bld + tm.cars + tm.bridges + tm.lamps + tm.trees - tiles0;
+      if (ms > 16.7) slow.push({ ms: +ms.toFixed(1), step: +game.lastStepMs.toFixed(1), nav: +game.lastNavMs.toFixed(1), tiles: +tiles.toFixed(1), jobs: city.tileJobs, what: Object.entries(tm).filter(([k, v]) => k !== 'n' && v - before[k] > 3).map(([k, v]) => `${k} ${Math.round(v - before[k])}`).join(' ') });
+    }
+    benching = false;
+    px.renderer.render = real;
+    lastFrame = performance.now();
+    times.sort((a, b) => a - b);
+    const mean = times.reduce((a, b) => a + b, 0) / n;
+    return { mean: +mean.toFixed(2), p95: +times[Math.floor(n * 0.95)].toFixed(2), max: +times[n - 1].toFixed(2), over16: times.filter((t) => t > 16.7).length, worst: slow.sort((a, b) => b.ms - a.ms).slice(0, 5) };
   },
   /** Test bot: what the graphics card was asked to draw last frame. */
   gpu: () => ({ calls: px.renderer.info.render.calls, tris: px.renderer.info.render.triangles, geos: px.renderer.info.memory.geometries, tex: px.renderer.info.memory.textures }),

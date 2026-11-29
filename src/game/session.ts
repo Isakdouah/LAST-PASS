@@ -14,7 +14,7 @@ import { cleanPlaces, NamedPlace } from '../map/places';
 import { createFires, Fires, stepFires } from '../sim/fire';
 import { cloneWorld, count, DEFAULT_RULES, Env, step, World } from '../sim/outbreak';
 import { buildRoadNet, markCovered, RoadNet } from '../sim/roadnet';
-import { enterStreet, equip, Kind, leaveStreet, newAgent, stepStreet, Street } from '../sim/street';
+import { enterStreet, equip, Kind, leaveStreet, navWork, newAgent, stepStreet, Street } from '../sim/street';
 import type { Sound } from '../audio';
 import { eventsBetween, WorldEvent } from './world';
 import { agreeChance, bond, cellOf, cellsIn, createHeroStates, escapeChance, EXITS, heroById, HeroState, HEROES, leaveChance, pathPoint, routeCells, setRouter } from './heroes';
@@ -432,6 +432,13 @@ function pathLengthTo(p: { x: number; y: number }[], k: number): number {
 export class Session {
   /** Average time of one street step (ms), for the speed meter and the test bot. */
   stepMs = 0;
+  /** Test bot: time in street steps and way-finding since the bot last looked (ms). */
+  lastStepMs = 0;
+  /** Most dots on the street right now (auto quality, see setZone). */
+  agentCap = MAX_AGENTS;
+  /** The game turns this on (bots and tests keep the full crowd, so they repeat exactly). */
+  autoCap = false;
+  lastNavMs = 0;
   streetAcc = 0;
   /** How far between the last two street steps the picture is (0..1). */
   streetAlpha = 1;
@@ -784,11 +791,17 @@ export class Session {
     const vw = box.x1 - box.x0, vh = box.y1 - box.y0;
     if (s && box.x0 >= s.x0 && box.y0 >= s.y0 && box.x1 <= s.x0 + s.w && box.y1 <= s.y0 + s.h && s.w * s.h <= (vw + 6) * (vh + 6) * 2.5)
       return;
-    if (s) this.pullCrews(true), leaveStreet(s, this.world);
+    if (s) {
+      // Auto quality for the crowd: if the last street took too long a step, the next one
+      // gets fewer dots (each stands for more people); quick ones earn the dots back.
+      if (this.autoCap && this.stepMs > 9) this.agentCap = Math.max(900, Math.round(this.agentCap * 0.8));
+      else if (this.autoCap && this.stepMs < 5) this.agentCap = Math.min(MAX_AGENTS, Math.round(this.agentCap * 1.15));
+      this.pullCrews(true), leaveStreet(s, this.world);
+    }
     const mx = Math.ceil(vw * 0.3) + 1, my = Math.ceil(vh * 0.3) + 1;
     const x0 = Math.max(0, Math.floor(box.x0) - mx), y0 = Math.max(0, Math.floor(box.y0) - my);
     const x1 = Math.min(GW, Math.ceil(box.x1) + mx), y1 = Math.min(GH, Math.ceil(box.y1) + my);
-    this.street = enterStreet(this.world, x0, y0, x1 - x0, y1 - y0, MAX_AGENTS, this.tick + 1, policeCells, (x, y) => blocked(x, y) || wet(x, y) || solidProps(x, y), this.env());
+    this.street = enterStreet(this.world, x0, y0, x1 - x0, y1 - y0, this.agentCap, this.tick + 1, policeCells, (x, y) => blocked(x, y) || wet(x, y) || solidProps(x, y), this.env());
     const w = this.world;
     for (let y = y0; y < y1; y++)
       for (let x = x0; x < x1; x++) {
@@ -1299,7 +1312,15 @@ export class Session {
         const t0 = performance.now();
         stepStreet(s, this.world, this.tick * 7919 + Math.floor(now) + n, dt, blocked, this.env(), onRoad, roadNet(), wet);
         this.stepMs = this.stepMs * 0.9 + (performance.now() - t0) * 0.1;
+        this.lastStepMs += performance.now() - t0;
         this.drainExits(s);
+      }
+      // Between steps: the next way-finding map, so its search has a frame to itself.
+      s.navAsync = true;
+      if (n === 0 && s.navDue) {
+        const t1 = performance.now();
+        navWork(s, 4);
+        this.lastNavMs += performance.now() - t1;
       }
       this.dropCrews();
       this.pullCrews();

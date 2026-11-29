@@ -78,7 +78,7 @@ function run(name: string, pick: (g: Session) => { x: number; y: number }, passT
               if (along > 0.3 && along < 2.2 && side < 0.45 && Math.cos(b.face - a.face) > 0.94) behind = true;
             }
         fileN++;
-        if (behind) fileY++;
+        if (behind) { fileY++; if (process.env.WHO) { const k = `file/${Kind[a.kind]}/r${a.role}/sp${Math.round(Math.hypot(a.vx, a.vy) * M * 15 * 2)}/lunge${a.lunge > 0 ? 1 : 0}/e${a.ease ? 1 : 0}/b${a.bump > 0 ? 1 : 0}`; const W = ((globalThis as any).WHO ??= {}); W[k] = (W[k] ?? 0) + 1; } }
       }
     }
     let movers = 0, stuck = 0;

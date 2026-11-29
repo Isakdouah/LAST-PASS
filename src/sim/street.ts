@@ -12,7 +12,7 @@
 // Positions are in map cells (1 cell is about 79 m); speeds and ranges are set in metres
 // and seconds of game time, so the street looks right at any zoom.
 import { endNode, nearestRoad, pointAt, RoadNet, RoadPoint } from './roadnet';
-import { at, buildNav, field, follow, Nav, sees, UNREACHED } from './nav';
+import { at, buildNav, FieldJob, fieldRun, fieldStart, follow, Nav, sees, UNREACHED } from './nav';
 import { CAR_SHARE, EVENING, Env, headShare, hitChance, outsideShare, rng, SKILL, World } from './outbreak';
 
 export const enum Kind {
@@ -282,6 +282,17 @@ export interface Street {
   fDead?: Uint16Array;
   fSafe?: Uint16Array;
   navT: number;
+  /** A way-finding map is due (navWork). */
+  navDue?: boolean;
+  /** Steps so far (some checks take turns by step). */
+  stepNo?: number;
+  /** Where the wrecks are, by 2 m square (cached; wrecks do not move). */
+  wreckB?: { key: string; map: Map<number, number[]>; box: number[] };
+  /** The game spreads the way-finding search over frames (navWork between steps). */
+  navAsync?: boolean;
+  navJob?: { which: number; job: FieldJob };
+  navSpare?: Uint16Array;
+  navDanger?: Uint8Array;
   navK?: number;
 }
 
@@ -526,6 +537,7 @@ function isLand(world: World, x: number, y: number): boolean {
 /** One street-level step of `dt` game seconds. Mutates and returns the street.
  *  `onRoad` says where a car can drive (defaults to anywhere not blocked). */
 export function stepStreet(s: Street, world: World, seed: number, dt = 0.25, blocked: Blocked = open, env: Env = EVENING, onRoad: Blocked = anyRoad, net?: RoadNet, wet: Blocked = open): Street {
+  const stepNo = (s.stepNo = (s.stepNo ?? 0) + 1);
   const r = rng(seed);
   s.shots = 0;
   const st = s.stats;
@@ -612,26 +624,18 @@ export function stepStreet(s: Street, world: World, seed: number, dt = 0.25, blo
   const nav = s.nav;
   const sqM = nav.res * M; // metres per square
   s.navT -= dt;
-  if (s.navT <= 0 || !s.fLive || !s.fDead) {
+  // A map due and nobody refreshed it between steps (navWork, on a frame of its own): do it now.
+  while (!s.fLive || !s.fDead) navWork(s);
+  if (s.navT <= 0) {
     s.navT += 1 / 4; // one of the three maps every quarter second (each is a big search)
     if (s.navT <= 0) s.navT = 1 / 4;
-    const which = !s.fLive ? 0 : !s.fDead ? 1 : ((s.navK = ((s.navK ?? 0) + 1) % 3));
-    if (which === 0) s.fLive = field(nav, s.agents.filter((a) => a.kind === Kind.Living && !a.gone && a.car !== 1 && a.turn < 0 && !a.spared), (HUNT * M * 1.4) / sqM, undefined, s.fLive);
-    else if (which === 1) s.fDead = field(nav, s.agents.filter((a) => a.kind === Kind.Dead && !a.gone && a.down <= 0), (SEE * M * 1.4) / sqM, undefined, s.fDead);
-    else {
-      const guns = s.agents.filter((a) => a.kind === Kind.Living && !a.gone && a.car !== 1 && a.turn < 0 && a.ammo > 0 && a.held === 0);
-      if (!guns.length) s.fSafe = undefined;
-      else {
-        // Danger: squares within 25 m of the dead cost more to cross.
-        const fd = s.fDead!;
-        const danger = new Uint8Array(fd.length);
-        const near = 25 / sqM;
-        for (let j = 0; j < fd.length; j++) {
-          const d = fd[j] / 5;
-          if (d < near) danger[j] = Math.round(((near - d) / near) * 40);
-        }
-        s.fSafe = field(nav, guns, (RALLY * M) / sqM, danger, s.fSafe);
-      }
+    // In the game the search runs between steps (navAsync); late, or in a test: now.
+    if (s.navAsync) {
+      while (s.navDue) navWork(s); // the last one is late: finish it now
+      s.navDue = true; // the next one, between steps
+    } else {
+      s.navDue = true;
+      navWork(s);
     }
   }
   /** Walking metres from a to the nearest source of field f (Infinity if out of reach). */
@@ -645,7 +649,7 @@ export function stepStreet(s: Street, world: World, seed: number, dt = 0.25, blo
   const way = (f: Uint16Array | undefined, a: { x: number; y: number; uid?: number }, down = true): [number, number] | null => {
     const d = f ? follow(nav, f, a.x, a.y, down) : null;
     if (!d) return null;
-    const lane = ((((a.uid ?? 0) * 2654435761) >>> 0) / 4294967296 - 0.5) * 0.7;
+    const lane = ((((a.uid ?? 0) * 2654435761) >>> 0) / 4294967296 - 0.5) * 0.9;
     const x = d[0] - d[1] * lane, y = d[1] + d[0] * lane;
     const l = Math.hypot(x, y) || 1;
     return [x / l, y / l];
@@ -1115,7 +1119,7 @@ export function stepStreet(s: Street, world: World, seed: number, dt = 0.25, blo
           const step = m(speed) * dt;
           const len = Math.hypot(tx, ty) || 1;
           let vx = (tx / len) * step, vy = (ty / len) * step;
-          const can = (x: number, y: number) => isLand(world, x, y) && !blocked(x, y) && onRoad(x, y);
+          const can = (x: number, y: number) => isLand(world, x, y) && !blocked(x, y) && !wet(x, y) && onRoad(x, y);
           if (!can(a.x + vx, a.y + vy)) {
             // Turn along the road: try the axes, then a random new heading.
             const base = Math.atan2(vy, vx);
@@ -1495,6 +1499,9 @@ export function stepStreet(s: Street, world: World, seed: number, dt = 0.25, blo
       const hx = tx / l, hy = ty / l;
       const X = Math.floor(a.x * CM), Y = Math.floor(a.y * CM);
       let ahead = 0, left = 0, right = 0;
+      // A fresh look every third step (the chosen side holds a while anyway).
+      const look = (a.uid + stepNo) % 3 === 0;
+      if (look)
       for (let dy = -1; dy <= 1; dy++)
         for (let dx = -1; dx <= 1; dx++)
           for (const o of bodyGrid.get((Y + dy) * G + X + dx) ?? []) {
@@ -1511,19 +1518,20 @@ export function stepStreet(s: Street, world: World, seed: number, dt = 0.25, blo
       // Pick the side with room (keep last side if it still has room); none: stay in line.
       let side = 0;
       if (ahead) {
-        const room = (sd: number) => (sd > 0 ? right : left) === 0;
-        const pref = a.ease ? Math.sign(a.ease) : ahead;
-        side = room(pref) ? pref : room(-pref) ? -pref : 0;
+        const n = (sd: number) => (sd > 0 ? right : left);
+        let pref = a.ease ? Math.sign(a.ease) : ahead;
+        if (n(-pref) < n(pref)) pref = -pref;
+        side = n(pref) <= 1 ? pref : 0;
       }
       // Keep to the chosen side a moment (no zigzag from one step to the next).
       if (side) a.ease = side * 1.2;
       else if (a.ease) {
         side = Math.sign(a.ease);
-        a.ease = a.ease > 0 ? Math.max(0, a.ease - dt) : Math.min(0, a.ease + dt);
+        if (look) a.ease = a.ease > 0 ? Math.max(0, a.ease - 3 * dt) : Math.min(0, a.ease + 3 * dt);
       }
       if (side) {
         // Only into open ground: a wall or water on that side means stay in line.
-        const c = Math.cos(0.3 * side), sn = Math.sin(0.3 * side);
+        const c = Math.cos(0.45 * side), sn = Math.sin(0.45 * side);
         const ex = hx * c - hy * sn, ey = hx * sn + hy * c;
         const px = a.x + (-hy * side) * (0.8 / M) + ex * (0.8 / M), py = a.y + (hx * side) * (0.8 / M) + ey * (0.8 / M);
         if (isLand(world, px, py) && !blocked(px, py) && !wet(px, py)) [tx, ty] = [ex, ey];
@@ -1622,30 +1630,50 @@ export function stepStreet(s: Street, world: World, seed: number, dt = 0.25, blo
           }
       }
     // Out of car bodies (cars and wrecks are about 4.4 x 1.8 m).
-    const pushOut = (cx: number, cy: number, face: number) => {
-      const fx = Math.cos(face), fy = Math.sin(face);
-      const X = Math.floor(cx * CM), Y = Math.floor(cy * CM);
-      for (let dy = -2; dy <= 2; dy++)
-        for (let dx = -2; dx <= 2; dx++) {
-          const b = grid.get((Y + dy) * G + X + dx);
-          if (b)
-            for (const a of b) {
-              const rx = (a.x - cx) * M, ry = (a.y - cy) * M;
-              const al = rx * fx + ry * fy, la = -rx * fy + ry * fx;
-              if (Math.abs(al) > 2.45 || Math.abs(la) > 1.15) continue;
-              // Out the nearer side.
-              if (2.45 - Math.abs(al) < 1.15 - Math.abs(la)) {
-                const k = (Math.sign(al) || 1) * 2.45 - al;
-                nudge(a, fx * k, fy * k);
-              } else {
-                const k = (Math.sign(la) || 1) * 1.15 - la;
-                nudge(a, -fy * k, fx * k);
-              }
-            }
+    // Each car body goes into the 2 m squares it can reach; then each walker checks only
+    // the bodies in its own square (far quicker than every car looking round itself).
+    const addBody = (map: Map<number, number[]>, boxes: number[], cx: number, cy: number, face: number) => {
+      const id = boxes.length / 4;
+      boxes.push(cx, cy, Math.cos(face), Math.sin(face));
+      const R = 2.7 / M; // half the length plus a little, in cells
+      for (let Y = Math.floor((cy - R) * CM); Y <= Math.floor((cy + R) * CM); Y++)
+        for (let X = Math.floor((cx - R) * CM); X <= Math.floor((cx + R) * CM); X++) {
+          const k = Y * G + X;
+          const l = map.get(k);
+          if (l) l.push(id);
+          else map.set(k, [id]);
         }
     };
-    for (const a of s.agents) if (a.car === 1 && !a.gone && a.kind === Kind.Living) pushOut(a.x, a.y, a.face);
-    for (const w of s.wrecks) if (w.x >= s.x0 && w.y >= s.y0 && w.x < s.x0 + s.w && w.y < s.y0 + s.h) pushOut(w.x, w.y, w.face);
+    const carB = new Map<number, number[]>(), carBox: number[] = [];
+    for (const a of s.agents) if (a.car === 1 && !a.gone && a.kind === Kind.Living) addBody(carB, carBox, a.x, a.y, a.face);
+    // Wrecks stay put: their squares are worked out again only when the list changes.
+    const wk = `${s.wrecks.length}:${s.wrecks[0]?.uid}:${s.wrecks[s.wrecks.length - 1]?.uid}`;
+    if (!s.wreckB || s.wreckB.key !== wk) {
+      const map = new Map<number, number[]>(), box: number[] = [];
+      for (const w of s.wrecks) if (w.x >= s.x0 && w.y >= s.y0 && w.x < s.x0 + s.w && w.y < s.y0 + s.h) addBody(map, box, w.x, w.y, w.face);
+      s.wreckB = { key: wk, map, box };
+    }
+    const sets: [Map<number, number[]>, number[]][] = [[carB, carBox], [s.wreckB.map, s.wreckB.box]];
+    for (const [map, boxes] of sets)
+      if (boxes.length)
+      for (const a of walkers) {
+        const l = map.get(Math.floor(a.y * CM) * G + Math.floor(a.x * CM));
+        if (!l) continue;
+        for (const id of l) {
+          const cx = boxes[id * 4], cy = boxes[id * 4 + 1], fx = boxes[id * 4 + 2], fy = boxes[id * 4 + 3];
+          const rx = (a.x - cx) * M, ry = (a.y - cy) * M;
+          const al = rx * fx + ry * fy, la = -rx * fy + ry * fx;
+          if (Math.abs(al) > 2.45 || Math.abs(la) > 1.15) continue;
+          // Out the nearer side.
+          if (2.45 - Math.abs(al) < 1.15 - Math.abs(la)) {
+            const k = (Math.sign(al) || 1) * 2.45 - al;
+            nudge(a, fx * k, fy * k);
+          } else {
+            const k = (Math.sign(la) || 1) * 1.15 - la;
+            nudge(a, -fy * k, fx * k);
+          }
+        }
+      }
   }
 
   // Bullets fly. A true shot hits its target when it gets there; anyone in the way, or
@@ -1809,4 +1837,47 @@ export function leaveStreet(s: Street, world: World): void {
     } else world.fallen[i] += s.scale;
   }
   for (let i = 0; i < world.healthy.length; i++) if (world.moving[i] > world.healthy[i]) world.moving[i] = world.healthy[i];
+}
+
+/** Refresh the next way-finding map (toward the living, the dead, or safety). The game
+ *  calls this between street steps with a time budget, so the big search is spread over
+ *  frames and never lands on a step's frame; a step finishes it itself if it is late. */
+export function navWork(s: Street, budgetMs = Infinity) {
+  const nav = s.nav;
+  if (!nav) return;
+  const sqM = nav.res * M;
+  if (!s.navJob) {
+    const which = !s.fLive ? 0 : !s.fDead ? 1 : ((s.navK = ((s.navK ?? 0) + 1) % 3));
+    const spare = s.navSpare;
+    s.navSpare = undefined;
+    if (which === 0) s.navJob = { which, job: fieldStart(nav, s.agents.filter((a) => a.kind === Kind.Living && !a.gone && a.car !== 1 && a.turn < 0 && !a.spared), (HUNT * M * 1.4) / sqM, undefined, spare) };
+    else if (which === 1) s.navJob = { which, job: fieldStart(nav, s.agents.filter((a) => a.kind === Kind.Dead && !a.gone && a.down <= 0), (SEE * M * 1.4) / sqM, undefined, spare) };
+    else {
+      const guns = s.agents.filter((a) => a.kind === Kind.Living && !a.gone && a.car !== 1 && a.turn < 0 && a.ammo > 0 && a.held === 0);
+      if (!guns.length) {
+        if (s.fSafe) s.navSpare = s.fSafe;
+        s.fSafe = undefined;
+        s.navDue = false;
+        return;
+      }
+      // Danger: squares within 25 m of the dead cost more to cross.
+      const fd = s.fDead!;
+      const danger = s.navDanger && s.navDanger.length === fd.length ? s.navDanger : (s.navDanger = new Uint8Array(fd.length));
+      const near = 25 / sqM;
+      for (let j = 0; j < fd.length; j++) {
+        const d = fd[j] / 5;
+        danger[j] = d < near ? Math.round(((near - d) / near) * 40) : 0;
+      }
+      s.navJob = { which, job: fieldStart(nav, guns, (RALLY * M) / sqM, danger, spare) };
+    }
+  }
+  const { which, job } = s.navJob;
+  if (!fieldRun(nav, job, budgetMs)) return;
+  const old = which === 0 ? s.fLive : which === 1 ? s.fDead : s.fSafe;
+  if (which === 0) s.fLive = job.dist;
+  else if (which === 1) s.fDead = job.dist;
+  else s.fSafe = job.dist;
+  if (old && old !== job.dist) s.navSpare = old;
+  s.navJob = undefined;
+  s.navDue = false;
 }

@@ -5,7 +5,7 @@
 // the simulated people as little figures, bullets as tracers, blood, fire and smoke.
 import * as THREE from 'three';
 import { det, GW, GH, CELL_X, CELL_Y, Session, places, blocked, roadNet, setSolidProps } from '../game/session';
-import { lampSpots, nearOtherRoad, paved, treeSpots } from './props';
+import { lampSpots, nearOtherRoad, paved, treeSpotsJob } from './props';
 import { buildLamps, buildTrees, propMaterial, TileTrees } from './propMeshes';
 import { nearestRoad, pointAt } from '../sim/roadnet';
 import { CAR_COLOURS, CAR_STYLES, carLightsGeometry, SIZE, VEHICLE_SCALE, vehicleGeometry, VKind } from './vehicles';
@@ -323,12 +323,12 @@ interface Tile {
   key: number;
   /** Sharp ground: built only when the tile is close enough to need it. */
   ground: THREE.Mesh | null;
-  /** Painting the sharp ground, a quarter at a time (then it becomes \`ground\`). */
-  canvas: HTMLCanvasElement | null;
-  groundQ: number;
-  /** Buildings, added a quarter of the square at a time. */
+  /** Buildings (made a slice at a time, see bldJob). */
   bld: THREE.Group;
-  bldQ: number;
+  bldDone: boolean;
+  /** The job being worked on for this square, a slice per call. */
+  gen: Generator<void, void> | null;
+  genKind: string;
   cars: THREE.Mesh | null;
   carsDone: boolean;
   lampsDone: boolean;
@@ -423,11 +423,25 @@ export function parkedAt(x: number, y: number): boolean {
 }
 setSolidProps(parkedAt);
 
+/** Run a step-by-step job to the end in one go. */
+export function drain<T>(g: Generator<void, T>): T {
+  for (;;) {
+    const r = g.next();
+    if (r.done) return r.value;
+  }
+}
 const carCache = new Map<string, THREE.BufferGeometry>();
 /** Parked cars for a tile, merged into one mesh with their shadows. */
-function parkedCars(x0: number, y0: number): THREE.BufferGeometry | null {
+function* parkedCars(x0: number, y0: number): Generator<void, THREE.BufferGeometry | null> {
   const spots = parkedCarSpots(x0, y0);
-  const list: THREE.BufferGeometry[] = dressingGeometry(dressingSpots(x0, y0), (x, y, o) => cellToLocal(x, y, o));
+  yield;
+  const dress = dressingSpots(x0, y0);
+  yield;
+  const list: THREE.BufferGeometry[] = [];
+  for (let k = 0; k < dress.length; k += 8) {
+    for (const g of dressingGeometry(dress, (x, y, o) => cellToLocal(x, y, o), k, Math.min(dress.length, k + 8))) list.push(g);
+    yield;
+  }
   if (!spots.length && !list.length) return null;
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(), sc = new THREE.Vector3(VEHICLE_SCALE, VEHICLE_SCALE, VEHICLE_SCALE);
   const y = new THREE.Vector3(0, 1, 0), one = new THREE.Vector3(1, 1, 1);
@@ -436,7 +450,9 @@ function parkedCars(x0: number, y0: number): THREE.BufferGeometry | null {
   shadow.deleteAttribute('uv');
   shadow.deleteAttribute('normal');
   shadow.setAttribute('color', new THREE.BufferAttribute(new Float32Array(shadow.attributes.position.count * 3).fill(0.02), 3));
+  let count = 0;
   for (const c of spots) {
+    if (++count % 12 === 0) yield;
     q.setFromAxisAngle(y, c.angle);
     cellToLocal(c.x, c.y, p);
     const sh = shadow.clone();
@@ -450,6 +466,7 @@ function parkedCars(x0: number, y0: number): THREE.BufferGeometry | null {
     g.applyMatrix4(m);
     list.push(g);
   }
+  yield;
   return mergeColoured(list);
 }
 
@@ -460,10 +477,14 @@ function mergeColoured(list: THREE.BufferGeometry[]): THREE.BufferGeometry {
   let v = 0, i = 0;
   for (const g of list) {
     const p = g.attributes.position as THREE.BufferAttribute, c = g.attributes.color as THREE.BufferAttribute;
-    for (let k = 0; k < p.count; k++) {
-      P.set([p.getX(k), p.getY(k), p.getZ(k)], (v + k) * 3);
-      C.set([c.getX(k), c.getY(k), c.getZ(k)], (v + k) * 3);
-    }
+    if (p.itemSize === 3 && c.itemSize === 3 && p.array.length === p.count * 3 && c.array.length === c.count * 3 && !(p as any).isInterleavedBufferAttribute) {
+      P.set(p.array as Float32Array, v * 3);
+      C.set(c.array as Float32Array, v * 3);
+    } else
+      for (let k = 0; k < p.count; k++) {
+        P[(v + k) * 3] = p.getX(k), P[(v + k) * 3 + 1] = p.getY(k), P[(v + k) * 3 + 2] = p.getZ(k);
+        C[(v + k) * 3] = c.getX(k), C[(v + k) * 3 + 1] = c.getY(k), C[(v + k) * 3 + 2] = c.getZ(k);
+      }
     if (g.index) for (let k = 0; k < g.index.count; k++) I[i++] = v + g.index.getX(k);
     else for (let k = 0; k < p.count; k++) I[i++] = v + k;
     v += p.count;
@@ -792,22 +813,31 @@ export class CityLayer {
         }
         if (!tile) continue;
         tile.used = this.frameNo;
-        while (tile.bldQ < 4 && more()) (this.buildBldQ(tile), jobs++);
-        if (tile.bldQ < 4) continue;
+        // Each part of a square is a job done a slice at a time (one slice is a few ms).
+        const work = (kind: string, cat: 'ground' | 'bld' | 'cars' | 'lamps' | 'trees', make: () => Generator<void, void>): boolean => {
+          if (tile!.genKind !== kind) (tile!.gen = make()), (tile!.genKind = kind);
+          while (more()) {
+            jobs++;
+            this.lapT = performance.now();
+            const r = tile!.gen!.next();
+            this.lap(cat);
+            if (r.done) {
+              tile!.gen = null;
+              tile!.genKind = '';
+              return true;
+            }
+          }
+          return false;
+        };
+        if (!tile.bldDone && !work('bld', 'bld', () => this.bldJob(tile!))) continue;
         if (!close || d >= 3.5) {
-          while (close && !tile.ground && more()) (this.buildGround(tile), jobs++);
+          if (close && !tile.ground) work('ground', 'ground', () => this.groundJob(tile!));
           continue;
         }
-        while (!tile.ground && more()) (this.buildGround(tile), jobs++);
-        if (!tile.cars && !tile.carsDone && more()) (this.buildCars(tile), jobs++);
-        if (!tile.lamps && !tile.lampsDone && more()) (this.buildLampsFor(tile), jobs++);
-        if (!tile.trees && d < 3 && more()) {
-          const tt = performance.now();
-          tile.trees = buildTrees(treeSpots(tile.key % 1000 * TILE, Math.floor(tile.key / 1000) * TILE, this.treeDensity), this.propMat, (x, y, o) => cellToLocal(x, y, o));
-          for (const m of tile.trees.meshes) this.scene.add(m);
-          this.tileMs.trees += performance.now() - tt;
-          jobs++;
-        }
+        if (!tile.ground && !work('ground', 'ground', () => this.groundJob(tile!))) continue;
+        if (!tile.carsDone && !work('cars', 'cars', () => this.carsJob(tile!))) continue;
+        if (!tile.lampsDone && !work('lamps', 'lamps', () => this.lampsJob(tile!))) continue;
+        if (!tile.trees && d < 3 && !work('trees', 'trees', () => this.treesJob(tile!))) continue;
       }
       this.tileJobs = jobs;
     }
@@ -1050,7 +1080,7 @@ export class CityLayer {
   /** Map-square jobs done last frame. */
   tileJobs = 0;
   private lapT = 0;
-  private lap(k: 'ground' | 'tex' | 'bld' | 'cars' | 'bridges' | 'lamps') {
+  private lap(k: 'ground' | 'tex' | 'bld' | 'cars' | 'bridges' | 'lamps' | 'trees') {
     const t1 = performance.now();
     this.tileMs[k] += t1 - this.lapT;
     this.lapT = t1;
@@ -1072,47 +1102,43 @@ export class CityLayer {
       this.scene.add(bridges);
     }
     this.lap('bridges');
-    const tile: Tile = { key, ground: null, canvas: null, groundQ: 0, bld, bldQ: 0, cars: null, carsDone: false, bridges, lamps: null, lampsDone: false, trees: null, used: this.frameNo };
+    const tile: Tile = { key, ground: null, bld, bldDone: false, gen: null, genKind: '', cars: null, carsDone: false, bridges, lamps: null, lampsDone: false, trees: null, used: this.frameNo };
     this.tiles.set(key, tile);
     return tile;
   }
-  /** One quarter of a square's buildings. */
-  private buildBldQ(tile: Tile) {
-    this.lapT = performance.now();
-    const q = tile.bldQ++;
-    const half = TILE / 2;
-    const x0 = (tile.key % 1000) * TILE + (q % 2) * half, y0 = Math.floor(tile.key / 1000) * TILE + Math.floor(q / 2) * half;
-    const bg = buildingGeometry(det.buildings, x0, y0, half, half);
+  /** A square's buildings, a few at a time, into one mesh (one draw call per square). */
+  private *bldJob(tile: Tile): Generator<void, void> {
+    const acc = newBldAcc();
+    yield* addBuildings(acc, det.buildings, (tile.key % 1000) * TILE, Math.floor(tile.key / 1000) * TILE, TILE, TILE);
+    yield;
+    const bg = yield* bldGeometryJob(acc);
     if (bg) {
       const m = new THREE.Mesh(bg, this.bldMat);
       m.renderOrder = 0;
       tile.bld.add(m);
     }
-    this.lap('bld');
+    tile.bldDone = true;
   }
-  /** Sharp ground painted at about 1 m per pixel, a quarter of the square per call. */
-  private buildGround(tile: Tile) {
-    this.lapT = performance.now();
+  /** Sharp ground painted at about 1 m per pixel, a sixteenth of the square per slice. */
+  private *groundJob(tile: Tile): Generator<void, void> {
     const x0 = (tile.key % 1000) * TILE, y0 = Math.floor(tile.key / 1000) * TILE;
     const PPC = 80; // pixels per cell: about 1 m per pixel
-    if (!tile.canvas) {
-      tile.canvas = document.createElement('canvas');
-      tile.canvas.width = tile.canvas.height = TILE * PPC;
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = TILE * PPC;
+    const g = canvas.getContext('2d')!;
+    const n = 4, part = TILE / n;
+    for (let q = 0; q < n * n; q++) {
+      const qx = (q % n) * part, qy = Math.floor(q / n) * part;
+      g.save();
+      g.beginPath();
+      g.rect(qx * PPC, qy * PPC, part * PPC, part * PPC);
+      g.clip();
+      g.translate(qx * PPC, qy * PPC);
+      drawGround(g, x0 + qx, y0 + qy, part, part, PPC);
+      g.restore();
+      yield;
     }
-    const q = tile.groundQ++;
-    const half = TILE / 2, qx = (q % 2) * half, qy = Math.floor(q / 2) * half;
-    const g = tile.canvas.getContext('2d')!;
-    g.save();
-    g.beginPath();
-    g.rect(qx * PPC, qy * PPC, half * PPC, half * PPC);
-    g.clip();
-    g.translate(qx * PPC, qy * PPC);
-    drawGround(g, x0 + qx, y0 + qy, half, half, PPC);
-    g.restore();
-    this.lap('ground');
-    if (tile.groundQ < 4) return;
-    const tex = new THREE.CanvasTexture(tile.canvas);
-    tile.canvas = null;
+    const tex = new THREE.CanvasTexture(canvas);
     tex.colorSpace = THREE.NoColorSpace;
     tex.anisotropy = 4;
     tex.magFilter = THREE.NearestFilter; // crisp texels up close: pixel art, not blur
@@ -1124,12 +1150,9 @@ export class CityLayer {
     ground.visible = false;
     this.scene.add(ground);
     tile.ground = ground;
-    this.lap('tex');
   }
-  private buildCars(tile: Tile) {
-    this.lapT = performance.now();
-    const x0 = (tile.key % 1000) * TILE, y0 = Math.floor(tile.key / 1000) * TILE;
-    const cg = parkedCars(x0, y0);
+  private *carsJob(tile: Tile): Generator<void, void> {
+    const cg = yield* parkedCars((tile.key % 1000) * TILE, Math.floor(tile.key / 1000) * TILE);
     tile.carsDone = true;
     if (cg) {
       tile.cars = new THREE.Mesh(cg, parkedMat);
@@ -1137,15 +1160,18 @@ export class CityLayer {
       tile.cars.visible = false;
       this.scene.add(tile.cars);
     }
-    this.lap('cars');
   }
-  private buildLampsFor(tile: Tile) {
-    this.lapT = performance.now();
+  private *lampsJob(tile: Tile): Generator<void, void> {
     const x0 = (tile.key % 1000) * TILE, y0 = Math.floor(tile.key / 1000) * TILE;
     tile.lamps = buildLamps(lampSpots(x0, y0), this.propMat, (x, y, o) => cellToLocal(x, y, o));
     tile.lampsDone = true;
     if (tile.lamps) (tile.lamps.visible = false), this.scene.add(tile.lamps);
-    this.lap('lamps');
+  }
+  private *treesJob(tile: Tile): Generator<void, void> {
+    const spots = yield* treeSpotsJob(tile.key % 1000 * TILE, Math.floor(tile.key / 1000) * TILE, this.treeDensity);
+    yield;
+    tile.trees = buildTrees(spots, this.propMat, (x, y, o) => cellToLocal(x, y, o));
+    for (const m of tile.trees.meshes) this.scene.add(m);
   }
 
   private dropTile(t: Tile) {
@@ -1630,16 +1656,29 @@ export function drawGround(g: CanvasRenderingContext2D, x0: number, y0: number, 
  *  for windows, and a flat roof. Returns null when the tile has none. */
 const PARAPET = 0.9;
 export function buildingGeometry(s: Shapes, x0: number, y0: number, qw = TILE, qh = TILE): THREE.BufferGeometry | null {
-  const B: Buf = { P: [], N: [], U: [], S: [], H: [], K: [], I: [] };
+  const acc = newBldAcc();
+  drain(addBuildings(acc, s, x0, y0, qw, qh));
+  return bldGeometry(acc);
+}
+export interface BldAcc {
+  B: Buf;
+  L: number[];
+}
+export const newBldAcc = (): BldAcc => ({ B: { P: [], N: [], U: [], S: [], H: [], K: [], I: [] }, L: [] });
+/** Add the buildings whose centres are in this box to an accumulator (built a part at a time). */
+export function* addBuildings(acc: BldAcc, s: Shapes, x0: number, y0: number, qw = TILE, qh = TILE): Generator<void, void> {
+  const B = acc.B;
   const { P, N, U, S, H, I } = B;
-  const L: number[] = []; // lift per vertex: each building's lowest ground
+  const L = acc.L; // lift per vertex: each building's lowest ground
   let lift = 0;
   const fillLift = () => {
     while (L.length < P.length / 3) L.push(lift);
   };
   const v = new THREE.Vector3();
   const rp = { x: 0, y: 0, tx: 1, ty: 0 };
+  let count = 0;
   for (const k of query(s, x0, y0, x0 + qw, y0 + qh)) {
+    if (++count % 6 === 0) yield; // a few buildings at a time (the loader spreads them over frames)
     const cx = (s.box[k * 4] + s.box[k * 4 + 2]) / 2, cy = (s.box[k * 4 + 1] + s.box[k * 4 + 3]) / 2;
     if (cx < x0 || cy < y0 || cx >= x0 + qw || cy >= y0 + qh) continue;
     const o = s.off[k];
@@ -1760,17 +1799,29 @@ export function buildingGeometry(s: Shapes, x0: number, y0: number, qw = TILE, q
       if (h > 14 && inside(mx, mz)) hbox(B, mx, h, mz, ax, az, 2.4, 1.8, 1.6, seed, HK.wall);
     }
   }
-  if (!P.length) return null;
   fillLift();
+}
+export function bldGeometry(acc: BldAcc): THREE.BufferGeometry | null {
+  return drain(bldGeometryJob(acc));
+}
+/** The mesh from the accumulated parts, an attribute per slice (a big square is a lot of numbers). */
+export function* bldGeometryJob(acc: BldAcc): Generator<void, THREE.BufferGeometry | null> {
+  const { P, N, U, S, H, I } = acc.B, L = acc.L, B = acc.B;
+  if (!P.length) return null;
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+  yield;
   g.setAttribute('normal', new THREE.Float32BufferAttribute(N, 3));
+  yield;
   g.setAttribute('aU', new THREE.Float32BufferAttribute(U, 1));
   g.setAttribute('aSeed', new THREE.Float32BufferAttribute(S, 1));
   g.setAttribute('aH', new THREE.Float32BufferAttribute(H, 1));
+  yield;
   g.setAttribute('aK', new THREE.Float32BufferAttribute(B.K, 1));
   g.setAttribute('aLift', new THREE.Float32BufferAttribute(L, 1));
+  yield;
   g.setIndex(I);
+  yield;
   g.computeBoundingSphere();
   return g;
 }

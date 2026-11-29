@@ -21,16 +21,21 @@ export interface Buf {
 }
 
 /** One triangle with a given outward normal; the winding is fixed to face that way. */
-export function tri(b: Buf, a: number[], c: number[], d: number[], n: number[], seed: number, kind: number, h = 0, u = [0, 0, 0]) {
-  const base = b.P.length / 3;
-  b.P.push(...a, ...c, ...d);
-  for (let q = 0; q < 3; q++) b.N.push(n[0], n[1], n[2]), b.S.push(seed), b.H.push(h), b.K.push(kind);
+export function tri(b: Buf, a: number[], c: number[], d: number[], n: number[], seed: number, kind: number, h = 0, u = U0) {
+  const P = b.P, base = P.length / 3;
+  P.push(a[0], a[1], a[2], c[0], c[1], c[2], d[0], d[1], d[2]);
+  const n0 = n[0], n1 = n[1], n2 = n[2];
+  b.N.push(n0, n1, n2, n0, n1, n2, n0, n1, n2);
+  b.S.push(seed, seed, seed);
+  b.H.push(h, h, h);
+  b.K.push(kind, kind, kind);
   b.U.push(u[0], u[1], u[2]);
-  const e1 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]], e2 = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
-  const cx = e1[1] * e2[2] - e1[2] * e2[1], cy = e1[2] * e2[0] - e1[0] * e2[2], cz = e1[0] * e2[1] - e1[1] * e2[0];
-  if (cx * n[0] + cy * n[1] + cz * n[2] >= 0) b.I.push(base, base + 1, base + 2);
+  const e10 = c[0] - a[0], e11 = c[1] - a[1], e12 = c[2] - a[2], e20 = d[0] - a[0], e21 = d[1] - a[1], e22 = d[2] - a[2];
+  const cx = e11 * e22 - e12 * e21, cy = e12 * e20 - e10 * e22, cz = e10 * e21 - e11 * e20;
+  if (cx * n0 + cy * n1 + cz * n2 >= 0) b.I.push(base, base + 1, base + 2);
   else b.I.push(base, base + 2, base + 1);
 }
+const U0 = [0, 0, 0];
 
 export function quad(b: Buf, a: number[], c: number[], d: number[], e: number[], n: number[], seed: number, kind: number, h = 0) {
   tri(b, a, c, d, n, seed, kind, h);

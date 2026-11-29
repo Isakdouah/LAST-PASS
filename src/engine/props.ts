@@ -152,12 +152,21 @@ function pickKind(h: number, wild: boolean): TreeKind {
 
 /** Trees in a tile, by rule. Deterministic: the same tile always gets the same trees. */
 export function treeSpots(x0: number, y0: number, density = 1): Tree[] {
+  const g = treeSpotsJob(x0, y0, density);
+  for (;;) {
+    const r = g.next();
+    if (r.done) return r.value;
+  }
+}
+/** The same, a slice at a time (the map loader spreads it over frames). */
+export function* treeSpotsJob(x0: number, y0: number, density = 1): Generator<void, Tree[]> {
   const net = roadNet();
   const out: Tree[] = [];
   const x1 = x0 + TILE, y1 = y0 + TILE;
   const lamps = lampSpots(x0 - 1, y0 - 1, x1 + 1, y1 + 1);
   const water = maskOf(det.water, x0 - 0.5, y0 - 0.5, TILE + 1, TILE + 1);
   const park = maskOf(det.parks, x0, y0, TILE, TILE);
+  yield;
   const ok = (x: number, y: number, gap = 1.4) => {
     if (x < x0 || y < y0 || x >= x1 || y >= y1) return false;
     // Trunk and crown clear of walls (crown radius about 3 m).
@@ -179,6 +188,7 @@ export function treeSpots(x0: number, y0: number, density = 1): Tree[] {
   for (const k of query(s, x0 - 0.3, y0 - 0.3, x1 + 0.3, y1 + 0.3)) {
     const wm = s.meta[k];
     if (wm < 6 || wm > 13 || det.bridgeRoads.has(k)) continue;
+    yield;
     const o = s.off[k], n = s.off[k + 1] - o;
     let carry = 4 + hash(k * 7) * 6;
     for (let j = 0; j + 1 < n; j++) {
@@ -213,6 +223,7 @@ export function treeSpots(x0: number, y0: number, density = 1): Tree[] {
   const nx = Math.ceil((TILE * CELL_X) / step), ny = Math.ceil((TILE * CELL_Y) / step);
   for (let j = 0; j < ny; j++)
     for (let i = 0; i < nx; i++) {
+      if (i === 0) yield;
       const seed = (y0 * 64 + j) * 100003 + x0 * 64 + i;
       const x = x0 + ((i + 0.2 + hash(seed) * 0.6) * step) / CELL_X;
       const y = y0 + ((j + 0.2 + hash(seed + 5) * 0.6) * step) / CELL_Y;

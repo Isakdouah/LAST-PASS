@@ -46,11 +46,26 @@ export const navIndex = (n: Nav, x: number, y: number): number => {
  * A bucket queue: costs are small whole numbers, so no sorting is needed.
  */
 export function field(n: Nav, sources: { x: number; y: number }[], maxDist = 400, extra?: Uint8Array, out?: Uint16Array): Uint16Array {
+  const j = fieldStart(n, sources, maxDist, extra, out);
+  fieldRun(n, j, Infinity);
+  return j.dist;
+}
+
+/** A field being worked out a bit at a time (so a big search can be spread over frames). */
+export interface FieldJob {
+  dist: Uint16Array;
+  buckets: number[][];
+  d: number;
+  pending: number;
+  cap: number;
+  extra?: Uint8Array;
+}
+
+export function fieldStart(n: Nav, sources: { x: number; y: number }[], maxDist = 400, extra?: Uint8Array, out?: Uint16Array): FieldJob {
   const N = n.W * n.H;
   const dist = out && out.length === N ? out : new Uint16Array(N);
   dist.fill(UNREACHED);
   const cap = Math.min(UNREACHED - 64, Math.round(maxDist * ORTHO));
-  const SIZE = 64; // bucket ring (bigger than any one step cost)
   const buckets: number[][] = Array.from({ length: SIZE }, () => []);
   let pending = 0;
   for (const s of sources) {
@@ -62,13 +77,26 @@ export function field(n: Nav, sources: { x: number; y: number }[], maxDist = 400
     buckets[0].push(i);
     pending++;
   }
-  const W = n.W, H = n.H, wall = n.wall;
-  for (let d = 0; pending > 0 && d <= cap; d++) {
+  return { dist, buckets, d: 0, pending, cap, extra };
+}
+const SIZE = 64; // bucket ring (bigger than any one step cost)
+
+/** Spread the field further for up to `budgetMs` milliseconds. True when it is finished. */
+export function fieldRun(n: Nav, job: FieldJob, budgetMs: number): boolean {
+  const W = n.W, H = n.H, wall = n.wall, dist = job.dist, buckets = job.buckets, cap = job.cap, extra = job.extra;
+  const t0 = budgetMs < Infinity ? performance.now() : 0;
+  let pending = job.pending, d = job.d, work = 0;
+  for (; pending > 0 && d <= cap; d++) {
+    if (budgetMs < Infinity && work > 4096) {
+      work = 0;
+      if (performance.now() - t0 > budgetMs) break;
+    }
     const b = buckets[d % SIZE];
     while (b.length) {
       const i = b.pop()!;
       pending--;
       if (dist[i] !== d) continue;
+      work++;
       const x = i % W, y = (i / W) | 0;
       for (let dy = -1; dy <= 1; dy++) {
         const ny = y + dy;
@@ -91,7 +119,11 @@ export function field(n: Nav, sources: { x: number; y: number }[], maxDist = 400
       }
     }
   }
-  return dist;
+  job.pending = pending;
+  job.d = d;
+  const done = pending <= 0 || d > cap;
+  if (done) for (const b of buckets) b.length = 0;
+  return done;
 }
 
 function nearestFree(n: Nav, i: number): number {

@@ -119,7 +119,7 @@ const S = 1.3; // drawn a little over life size, like the people and cars
 const POLE_H = 9;
 
 /** Coloured box geometries for the dressing, in local metres. */
-export function dressingGeometry(items: Dress[], toLocal: (x: number, y: number, out: THREE.Vector3) => THREE.Vector3): THREE.BufferGeometry[] {
+export function dressingGeometry(items: Dress[], toLocal: (x: number, y: number, out: THREE.Vector3) => THREE.Vector3, from = 0, to = items.length): THREE.BufferGeometry[] {
   const out: THREE.BufferGeometry[] = [];
   const p = new THREE.Vector3(), m = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), sc = new THREE.Vector3(S, S, S);
   const place = (parts: THREE.BufferGeometry[], x: number, y: number, fx: number, fy: number, scale = sc) => {
@@ -129,7 +129,8 @@ export function dressingGeometry(items: Dress[], toLocal: (x: number, y: number,
     for (const g of parts) out.push(g.applyMatrix4(m));
   };
   const top = (it: Dress) => toLocal(it.x, it.y, new THREE.Vector3()).setY(POLE_H * 0.95);
-  for (const it of items) {
+  for (let ii = from; ii < to; ii++) {
+    const it = items[ii];
     if (it.kind === 'stop') {
       place([box(0.07, 2.1, 0.07, 0, 1.05, 0, 0x8a8a8c), box(0.62, 0.62, 0.04, 0, 2.05, 0.05, 0xb3161a), box(0.44, 0.12, 0.02, 0, 2.05, 0.08, 0xe8e4dc)], it.x, it.y, it.fx, it.fy);
     } else if (it.kind === 'hydrant') {

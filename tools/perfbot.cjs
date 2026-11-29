@@ -17,9 +17,11 @@ const wait = (p, ms) => p.waitForTimeout(ms);
   const cdp = await p.context().newCDPSession(p);
   await cdp.send('Profiler.enable');
   const out = [];
-  for (const d of [20, 8, 3.6, 1.5, 0.6, 0.15]) {
+  for (const d of (process.env.HEIGHTS ? process.env.HEIGHTS.split(",").map(Number) : [20, 8, 3.6, 1.5, 0.6, 0.15])) {
     await p.evaluate(([x, y, d]) => lastPass.lookCell(x, y, d), [f.x, f.y, d]);
-    await wait(p, 6000);
+    await wait(p, 300);
+    const arrive = await p.evaluate(() => lastPass.bench(240)); // the first 4 s at this height, at a true 60 a second
+    await wait(p, 5000);
     await p.evaluate(() => lastPass.cpuWindow());
     await cdp.send('Profiler.start');
     await wait(p, 4000);
@@ -49,7 +51,8 @@ const wait = (p, ms) => p.waitForTimeout(ms);
     const top = [...self.entries()].filter(([k]) => k !== '(idle)' && k !== '(program)' && k !== '(root)').sort((a, b) => b[1] - a[1]).slice(0, 10).map(([k, v]) => `${k} ${(100 * v / busy).toFixed(1)}%`);
     const info = await p.evaluate(() => ({ win: lastPass.cpuWindow(), fps: +lastPass.fps().toFixed(1), cpu: +lastPass.cpu().toFixed(1), sim: +lastPass.game.stepMs.toFixed(1), gpu: lastPass.gpu(), agents: lastPass.game.street ? lastPass.game.street.agents.length : 0, tiles: JSON.parse(JSON.stringify(lastPass.tileMs(), (k, v) => (typeof v === 'number' ? Math.round(v) : v))) }));
     const idle = ((self.get('(idle)') || 0) / total * 100).toFixed(0);
-    const row = { d, ...info, idlePct: idle, top, callers: Object.entries(callers).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, v]) => `${k} ${Math.round(v)}ms`) };
+    const steady = await p.evaluate(() => lastPass.bench(240));
+    const row = { d, arrive, steady, ...info, idlePct: idle, top, callers: Object.entries(callers).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, v]) => `${k} ${Math.round(v)}ms`) };
     console.log(JSON.stringify(row));
     out.push(row);
   }
