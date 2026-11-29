@@ -541,6 +541,12 @@ function endText() {
   const inHolds = held.reduce((a, q) => a + q.people, 0);
   const fell = game.holds.list.filter((q) => q.state === 'fallen');
   h += `<div>In holdouts at dawn: <span class="mark">${Math.round(inHolds).toLocaleString('en-US')}</span> people in ${held.length} places. ${fell.length} places fell in the night.</div>`;
+  {
+    const L = game.preps.list;
+    const n = (ph: string) => L.filter((q) => q.phase === ph).length;
+    const start = L.reduce((x, q) => x + q.start, 0), lived = L.reduce((x, q) => x + (q.phase === 'lost' || (q.phase === 'joined' && game.holds.list[q.goal.hold]?.state === 'fallen') ? 0 : q.people + q.coming.reduce((y, c) => y + c.people, 0)), 0);
+    h += `<div>Preppers: ${n('out')} of ${L.length} networks got out of the city, ${n('joined')} went into holdouts with their guns, ${n('lost')} went quiet. ${Math.round(lived)} of ${start} people made it through the night.</div>`;
+  }
   if (held.length) h += `<div class="small">${held.slice(0, 5).map((q) => `${esc(q.name)}: ${Math.round(q.people)}`).join(' · ')}</div>`;
   h += `<br><div>The people you talked to:</div><div class="small">`;
   for (const g of r.groups) {
@@ -930,6 +936,14 @@ function drawLabels() {
       hud.label(p.x, p.y, text, `contact hero${picked === hero.id ? ' picked' : ''}${st.dead ? ' lost' : ''}`);
       blips.push({ id: hero.id, x: p.x, y: p.y, w: text.length * 7.5 + 8 });
     }
+    // Prepper networks you can hear on the ham bands (not at home, not gone).
+    for (const q of game.preps.list) {
+      if (q.phase === 'home' || q.phase === 'out' || q.phase === 'joined') continue;
+      const p = at(q.x, q.y, 6);
+      if (!p || p.x < 0 || p.x > W || p.y < 0 || p.y > H) continue;
+      const tag = q.phase === 'lost' ? '✕' : '◇';
+      hud.label(p.x, p.y, `${tag} ${q.name.split(' ').slice(0, 2).join(' ')} · ${q.phase === 'moving' ? 'on the road' : q.phase === 'lost' ? 'no answer' : Math.round(q.people) + ' at the house'}`, 'contact');
+    }
     // Help on the way.
     for (const c of game.radio.convoys) {
       const p = at(c.x, c.y, 6);
@@ -1054,6 +1068,19 @@ callsEl.addEventListener('pointerdown', (e) => {
   e.stopPropagation();
   const act = el.dataset.act!, x = Number(el.dataset.x), y = Number(el.dataset.y);
   if (act === 'look') flyTo(x, y, 0.9);
+  if (act === 'preps') {
+    // Watch the prepper networks: each press flies to the next one still in the city.
+    const L = game.preps.list;
+    const live = L.filter((q) => q.phase !== 'out' && q.phase !== 'joined' && q.phase !== 'lost');
+    const pool = live.length ? live : L;
+    if (pool.length) {
+      prepPick = (prepPick + 1) % pool.length;
+      const q = pool[prepPick];
+      flyTo(q.x, q.y, 0.9);
+      hud.say(q.name, prepCard(q), 8);
+    }
+    callsKey = '';
+  }
   if (act === 'dark') {
     handAct.talk = 3;
     const msg = game.doLightsOut(Number(el.dataset.id));
@@ -1067,6 +1094,14 @@ callsEl.addEventListener('pointerdown', (e) => {
     callsKey = '';
   }
 });
+let prepPick = -1;
+const PHASE: Record<string, string> = { home: 'at home, listening', linking: 'linking up', together: 'together at the rally house', moving: 'on the road', out: 'out of the city', joined: 'inside a holdout', lost: 'no answer' };
+function prepCard(q: (typeof game.preps.list)[number]): string {
+  const where = q.phase === 'moving' ? ` to ${q.goal.name}` : '';
+  const last = q.log.length ? ` Last heard ${localTime(q.log[q.log.length - 1].t)}: ${q.log[q.log.length - 1].text}` : '';
+  const n = q.phase === 'home' || q.phase === 'linking' ? q.start : Math.round(q.people);
+  return `${PHASE[q.phase]}${where}. ${n} people, ${Math.round(q.armed || q.coming.reduce((a, c) => a + c.armed, 0))} guns. Plan: ${q.plan === 'leave' ? 'leave the city' : 'help hold a precinct or station'}.${last}`;
+}
 function updateCalls(now: number) {
   const on = mode === 'play' && game.mode === 'play' && game.canLook();
   callsEl.style.display = on ? 'block' : 'none';
@@ -1091,6 +1126,13 @@ function updateCalls(now: number) {
     h += `</div>`;
   }
   for (const q of lost.slice(0, 2)) h += `<div class="cr lost">✕ ${esc(q.name)} · fell</div>`;
+  {
+    const L = game.preps.list;
+    const c = (f: (q: (typeof L)[number]) => boolean) => L.filter(f).length;
+    const parts = [`${L.length} networks`, `${c((q) => q.phase === 'linking' || q.phase === 'together')} linked up`, `${c((q) => q.phase === 'moving')} on the road`, `${c((q) => q.phase === 'out')} out`, `${c((q) => q.phase === 'joined')} in holdouts`];
+    if (c((q) => q.phase === 'lost')) parts.push(`${c((q) => q.phase === 'lost')} quiet`);
+    h += `<div class="cs">Preppers on the ham bands</div><div class="cr"><span class="cd">${parts.join(' · ')}</span> <span class="btn" data-act="preps" title="Watch the next prepper network (free: you only listen)">Watch preppers</span></div>`;
+  }
   h += `<div class="cs">Hot spots (seen from orbit)</div>`;
   for (const p of game.hotSpots(5)) h += `<div class="cr"><span class="cn" data-act="look" data-x="${p.x}" data-y="${p.y}">! ${esc(p.name)}</span> <span class="cd"><span class="dead">${Math.round(p.dead).toLocaleString('en-US')} dead</span> · ${Math.round(p.living).toLocaleString('en-US')} living</span></div>`;
   h += `<div class="cf">Click a name to look. Results show next pass.</div>`;

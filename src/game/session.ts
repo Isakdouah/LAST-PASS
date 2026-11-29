@@ -6,6 +6,7 @@ import mapFile from '../data/minneapolis.json';
 import detailFile from '../data/detail.json';
 import { outside } from '../sim/street';
 import { inWindow, localTime, nightOver, passIndex, PASSES, rateAt, realSeconds, untilWindow, fmt } from './clock';
+import { createPreppers, Preppers, prepAlive, stepPreppers } from './preppers';
 import { adviseLightsOut, createHoldouts, Holdout, Holdouts, insideDead, sheltered, stepHoldouts, KINDS, pressure as holdPressure } from './holdouts';
 import { createRadio, Group, nextLine, patch, Radio, stepRadio, tuned, warn, DIAL } from './radio';
 import { DetailFile, Detail, loadDetail, query, TILE } from '../map/detail';
@@ -71,6 +72,9 @@ function placeHoldout(h: Holdout) {
   const ht = best >= 0 ? b.meta[best] : 10;
   h.floors = Math.max(h.kind === 'apartments' ? 3 : 2, Math.min(20, Math.round(ht / 3.2)));
 }
+
+/** The ways out of the city, in map cells (for the preppers who planned to leave). */
+const prepExits = () => EXITS.map((e) => ({ x: Math.min(GW - 1, Math.max(0, ((e.lon + 93.36) / 0.36) * GW)), y: Math.min(GH - 1, Math.max(0, ((45.06 - e.lat) / 0.19) * GH)), name: e.name }));
 
 export const blazeMap: BlazeMap = { shapes: det.buildings, cellX: 78.7, cellY: 81.3, query: (x0, y0, x1, y1) => query(det.buildings, x0, y0, x1, y1) };
 export const GW = city.width;
@@ -480,6 +484,9 @@ export class Session {
   startPop = 1;
   /** Holdouts: where people gather to wait for daylight. */
   holds!: Holdouts;
+  /** Prepper networks (8-12): they link up, hold a house, then leave or go to help a holdout. */
+  preps!: Preppers;
+  private exitCells: { x: number; y: number; name: string }[] | undefined;
   /** Air time: how many things you can say on the radio this pass (link and power budget). */
   air = AIR;
   private airPass = -1;
@@ -553,6 +560,7 @@ export class Session {
     this.resp = createResponders(places, this.world);
     this.holds = createHoldouts(places, this.world);
     for (const h of this.holds.list) placeHoldout(h);
+    this.preps = createPreppers(this.world, 20091016);
     this.air = AIR;
     this.airPass = -1;
     this.holdLog = [];
@@ -767,6 +775,7 @@ export class Session {
       const ev = stepHoldouts(this.holds, w, this.t, this.env().dark, this.tick * 7121 + 9, (text) => this.holdRadio(text), this.env().news);
       for (const h of ev.fell) this.holdLog.push({ t: this.t, id: h.id, text: `${localTime(this.t)} ${h.name} fell.` });
     }
+    stepPreppers(this.preps, w, this.holds, this.t, this.env().dark, this.env().news, this.tick * 4099 + 5, (this.exitCells ??= prepExits()), (a, b) => streetPath(a, b), (who, text) => this.prepRadio(who, text));
     const statusBefore = this.radio.groups.map((g) => g.status);
     // Help that was sent drives along the streets, not through the river.
     for (const c of this.radio.convoys) if (!c.path) (c.path = streetPath({ x: c.x, y: c.y }, { x: c.to.x, y: c.to.y })), (c.at = 0);
@@ -1445,6 +1454,14 @@ export class Session {
     this.holdSaid = this.t;
     this.say('Holdout', text, 7);
   }
+  /** Prepper traffic on the ham bands: heard during a pass, not every line. */
+  private prepSaid = -1e9;
+  private prepRadio(who: string, text: string) {
+    if (this.mode !== 'play' || !inWindow(this.t)) return;
+    if (this.t - this.prepSaid < 90) return;
+    this.prepSaid = this.t;
+    this.say(`Ham radio · ${who}`, text, 6);
+  }
   /** Spend one unit of air time; says why not if there is none left. */
   spendAir(): boolean {
     if (this.mode !== 'play') return true;
@@ -1609,7 +1626,7 @@ export class Session {
   }
 
   totals() {
-    let alive = count(this.world.healthy) + crewTotal(this.resp) + sheltered(this.holds);
+    let alive = count(this.world.healthy) + crewTotal(this.resp) + sheltered(this.holds) + prepAlive(this.preps);
     let dead = count(this.world.infected) + insideDead(this.holds);
     const s = this.street;
     if (s) {
